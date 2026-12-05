@@ -69,11 +69,16 @@ class ZteLegacyDriver : RouterDriver {
         username: String,
         password: String
     ): RouterResult<Unit> = withContext(Dispatchers.IO) {
-        val resolvedBase = baseUrl.trimEnd('/')
+        var resolvedBase = baseUrl.trimEnd('/')
         this@ZteLegacyDriver.baseUrl = resolvedBase
         this@ZteLegacyDriver.client = client
 
-        val page = getString(client, "$resolvedBase/") ?: ""
+        val rootFetch = fetchPage(client, "$resolvedBase/")
+        if (rootFetch != null && rootFetch.finalBaseUrl.isNotBlank()) {
+            resolvedBase = rootFetch.finalBaseUrl
+            this@ZteLegacyDriver.baseUrl = resolvedBase
+        }
+        val page = rootFetch?.body ?: ""
         val token = extractLoginToken(page)
 
         val form = FormBody.Builder()
@@ -311,7 +316,9 @@ class ZteLegacyDriver : RouterDriver {
         DriverNetHelper.trace("GemeliZteLegacy", debugLog, entry)
     }
 
-    private fun getString(c: OkHttpClient, url: String): String? = runCatching {
+    private data class PageResult(val finalBaseUrl: String, val body: String)
+
+    private fun fetchPage(c: OkHttpClient, url: String): PageResult? = runCatching {
         c.newCall(
             Request.Builder()
                 .url(url)
@@ -321,9 +328,21 @@ class ZteLegacyDriver : RouterDriver {
         ).execute().use { resp ->
             val body = if (resp.isSuccessful) resp.body?.string() else null
             logTrace("GET ${url.removePrefix(baseUrl)} -> HTTP ${resp.code} (${body?.length ?: 0} chars)")
-            body
+            if (body == null) {
+                null
+            } else {
+                val u = resp.request.url
+                val portSuffix = if ((u.scheme == "http" && u.port != 80) || (u.scheme == "https" && u.port != 443)) {
+                    ":${u.port}"
+                } else {
+                    ""
+                }
+                PageResult("${u.scheme}://${u.host}$portSuffix", body)
+            }
         }
     }.getOrNull()
+
+    private fun getString(c: OkHttpClient, url: String): String? = fetchPage(c, url)?.body
 
     private fun extractJsAssign(html: String, key: String): String? {
         val escaped = Regex.escape(key)

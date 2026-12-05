@@ -6,6 +6,7 @@ import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.Interceptor
 import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.TlsVersion
 import java.io.IOException
 import java.net.InetAddress
@@ -63,6 +64,7 @@ object RouterHttpClientFactory {
         allowedGatewayHost: String,
         wifiSocketFactory: SocketFactory? = null,
         allowLoopbackForTest: Boolean = false,
+        forceTls10: Boolean = false,
         cookieJar: InMemoryCookieJar = InMemoryCookieJar()
     ): OkHttpClient {
         val lanOnlyInterceptor = Interceptor { chain ->
@@ -78,7 +80,7 @@ object RouterHttpClientFactory {
         }
 
         @Suppress("DEPRECATION")
-        val legacyLocalTlsSpec = ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
+        val compatAllSpec = ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
             .tlsVersions(
                 TlsVersion.TLS_1_3,
                 TlsVersion.TLS_1_2,
@@ -88,10 +90,29 @@ object RouterHttpClientFactory {
             .allEnabledCipherSuites()
             .build()
 
+        @Suppress("DEPRECATION")
+        val tls10Spec = ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
+            .tlsVersions(TlsVersion.TLS_1_0, TlsVersion.TLS_1_1)
+            .allEnabledCipherSuites()
+            .build()
+
+        @Suppress("DEPRECATION")
+        val tls10OnlySpec = ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
+            .tlsVersions(TlsVersion.TLS_1_0)
+            .allEnabledCipherSuites()
+            .build()
+
+        val specs = if (forceTls10) {
+            listOf(tls10OnlySpec, ConnectionSpec.CLEARTEXT)
+        } else {
+            listOf(compatAllSpec, tls10Spec, ConnectionSpec.CLEARTEXT)
+        }
+
         val builder = OkHttpClient.Builder()
             .cookieJar(cookieJar)
             .addInterceptor(lanOnlyInterceptor)
-            .connectionSpecs(listOf(legacyLocalTlsSpec, ConnectionSpec.CLEARTEXT))
+            .protocols(listOf(Protocol.HTTP_1_1))
+            .connectionSpecs(specs)
             .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
@@ -108,10 +129,14 @@ object RouterHttpClientFactory {
             override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) = Unit
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
         }
-        val sslContext = SSLContext.getInstance("TLS").apply {
+        val sslContext = runCatching {
+            SSLContext.getInstance(if (forceTls10) "TLSv1" else "TLS")
+        }.getOrElse {
+            SSLContext.getInstance("TLS")
+        }.apply {
             init(null, arrayOf<TrustManager>(trustManager), SecureRandom())
         }
-        builder.sslSocketFactory(LegacyTlsSocketFactory(sslContext.socketFactory), trustManager)
+        builder.sslSocketFactory(LegacyTlsSocketFactory(sslContext.socketFactory, forceTls10), trustManager)
         builder.hostnameVerifier { hostname, _ ->
             hostname == allowedGatewayHost && PrivateIpGuard.isPrivateLanIp(hostname, allowLoopbackForTest)
         }
@@ -121,7 +146,8 @@ object RouterHttpClientFactory {
 }
 
 private class LegacyTlsSocketFactory(
-    private val delegate: SSLSocketFactory
+    private val delegate: SSLSocketFactory,
+    private val forceTls10: Boolean
 ) : SSLSocketFactory() {
 
     override fun getDefaultCipherSuites(): Array<String> = delegate.defaultCipherSuites
@@ -145,10 +171,18 @@ private class LegacyTlsSocketFactory(
     private fun enableLegacyProtocols(socket: Socket): Socket {
         if (socket is SSLSocket) {
             val supported = socket.supportedProtocols?.toSet().orEmpty()
-            val preferred = listOf("TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1")
+            val preferred = if (forceTls10) {
+                if ("TLSv1" in supported) listOf("TLSv1") else listOf("TLSv1", "TLSv1.1")
+            } else {
+                listOf("TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1")
+            }
             val enabled = preferred.filter { it in supported }
             if (enabled.isNotEmpty()) {
                 socket.enabledProtocols = enabled.toTypedArray()
+            }
+            val allCiphers = socket.supportedCipherSuites?.filterNot { it.contains("_NULL_", ignoreCase = true) }
+            if (!allCiphers.isNullOrEmpty()) {
+                socket.enabledCipherSuites = allCiphers.toTypedArray()
             }
         }
         return socket

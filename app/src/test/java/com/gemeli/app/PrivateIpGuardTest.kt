@@ -1,6 +1,10 @@
 package com.gemeli.app
 
 import com.gemeli.app.core.network.PrivateIpGuard
+import com.gemeli.app.core.network.RouterHttpClientFactory
+import okhttp3.Protocol
+import okhttp3.TlsVersion
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -30,5 +34,18 @@ class PrivateIpGuardTest {
     fun `allows loopback only when test flag is enabled`() {
         assertTrue(PrivateIpGuard.isPrivateLanIp("127.0.0.1", allowLoopbackForTest = true))
         assertTrue(PrivateIpGuard.isPrivateLanIp("localhost", allowLoopbackForTest = true))
+    }
+
+    @Test
+    fun `router http factory supports forced TLS 1_0 HTTP_1_1 client`() {
+        val client = RouterHttpClientFactory.create(
+            allowedGatewayHost = "127.0.0.1",
+            allowLoopbackForTest = true,
+            forceTls10 = true
+        )
+        assertEquals(listOf(Protocol.HTTP_1_1), client.protocols)
+        assertTrue(client.connectionSpecs.any { spec ->
+            spec.isTls && spec.tlsVersions?.contains(TlsVersion.TLS_1_0) == true
+        })
     }
 }

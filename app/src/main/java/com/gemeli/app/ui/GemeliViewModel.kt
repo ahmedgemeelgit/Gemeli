@@ -144,8 +144,16 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val client = buildClientForGateway(wifi.gatewayIp)
+            var probeResult = detector.detect(wifi.gatewayIp, client)
+            if (probeResult is RouterResult.Error) {
+                val tls10Client = buildClientForGateway(wifi.gatewayIp, forceTls10 = true)
+                val retryProbe = detector.detect(wifi.gatewayIp, tls10Client)
+                if (retryProbe is RouterResult.Success) {
+                    probeResult = retryProbe
+                }
+            }
 
-            when (val probeResult = detector.detect(wifi.gatewayIp, client)) {
+            when (probeResult) {
                 is RouterResult.Error -> {
                     _uiState.update {
                         it.copy(
@@ -277,7 +285,15 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
             wifiBinder.bindProcessToWifi()
             val wifi = gatewayDiscovery.inspectCurrentWifi()
             val client = buildClientForGateway(cleanIp)
-            when (val probeResult = detector.detect(cleanIp, client)) {
+            var probeResult = detector.detect(cleanIp, client)
+            if (probeResult is RouterResult.Error) {
+                val tls10Client = buildClientForGateway(cleanIp, forceTls10 = true)
+                val retryProbe = detector.detect(cleanIp, tls10Client)
+                if (retryProbe is RouterResult.Success) {
+                    probeResult = retryProbe
+                }
+            }
+            when (probeResult) {
                 is RouterResult.Success -> {
                     val detected = probeResult.data
                     val chosenOption = RouterCatalog.findBestMatch(detected.driverId, detected.modelName)
@@ -314,11 +330,12 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun profileKeyFor(wifiKey: String, driverId: String): String = "${wifiKey}_$driverId"
 
-    private fun buildClientForGateway(gatewayIp: String): OkHttpClient {
+    private fun buildClientForGateway(gatewayIp: String, forceTls10: Boolean = false): OkHttpClient {
         cookieJar.clear()
         return RouterHttpClientFactory.create(
             allowedGatewayHost = gatewayIp,
             wifiSocketFactory = wifiBinder.getWifiSocketFactory(),
+            forceTls10 = forceTls10,
             cookieJar = cookieJar
         ).also { activeClient = it }
     }
@@ -426,8 +443,25 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
             val client = activeClient ?: buildClientForGateway(detected.gatewayIp)
+            var result = driver.login(detected.baseUrl, client, username.trim(), password)
+            if (result is RouterResult.Error &&
+                !result.userMessageAr.contains("غلط") &&
+                (detected.probeSnapshot.statusCode == 0 || result.userMessageAr.contains("الاتصال") || result.userMessageAr.contains("نوصل"))
+            ) {
+                val tls10Client = buildClientForGateway(detected.gatewayIp, forceTls10 = true)
+                val retryRes = driver.login(detected.baseUrl, tls10Client, username.trim(), password)
+                if (retryRes is RouterResult.Success) {
+                    result = retryRes
+                } else if (detected.baseUrl.startsWith("http://")) {
+                    val httpsBase = "https://${detected.gatewayIp}"
+                    val httpsRes = driver.login(httpsBase, tls10Client, username.trim(), password)
+                    if (httpsRes is RouterResult.Success) {
+                        result = httpsRes
+                    }
+                }
+            }
 
-            when (val result = driver.login(detected.baseUrl, client, username.trim(), password)) {
+            when (result) {
                 is RouterResult.Success -> {
                     _uiState.update {
                         it.copy(
