@@ -13,8 +13,8 @@ android {
         minSdk = 28
         // API 35 targeting restricts TLS 1.0, which some local ZTE routers require.
         targetSdk = 34
-        versionCode = 5
-        versionName = "1.0.5"
+        versionCode = 6
+        versionName = "1.0.6"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

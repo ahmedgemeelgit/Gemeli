@@ -341,6 +341,69 @@ class AllDriversHardeningTest {
     }
 
     @Test
+    fun zteLegacy_followsLoginPageAndReadsTheAuthenticatedWifiFields() = runTest {
+        server.enqueue(MockResponse().setBody("""<script>location.replace('/login.gch')</script>"""))
+        server.enqueue(MockResponse().setBody("""
+            <form action="/authenticate.gch" method="post">
+                <input value="55" name="Frm_Logintoken">
+                <input name="Username">
+                <input name="Password" type="password">
+            </form>
+        """.trimIndent()))
+        server.enqueue(MockResponse().addHeader("Set-Cookie", "session=fixture; Path=/")
+            .setBody("""<script>location.replace('/home.gch')</script>"""))
+        server.enqueue(MockResponse().setBody("top_menu"))
+        server.enqueue(MockResponse().setBody("""
+            <input name="BackupESSID" value="Wrong network">
+            <input value="True &amp; Active" name="ESSID">
+            <input name="KeyPassphrase" value="********">
+            <a href="getpage.gch?pid=1002&amp;nextpage=net_wlan_security_t.gch">Security</a>
+        """.trimIndent()))
+        server.enqueue(MockResponse().setBody("""
+            <input name="ESSID" value="True &amp; Active">
+            <input name="PreSharedKey" value="fixture'key">
+        """.trimIndent()))
+        server.enqueue(MockResponse().setBody("""
+            <p>The gateway is 192.168.1.1</p>
+            <tr><td>192.168.1.12</td><td>12:23:34:45:56:67</td></tr>
+            <tr><td>192.168.1.24</td><td>12:23:34:45:56:68</td></tr>
+        """.trimIndent()))
+
+        val driver = ZteLegacyDriver()
+        assertTrue(driver.login(baseUrl(), testClient(), "admin", "fixture-admin") is RouterResult.Success)
+        val wifi = driver.getWifiConfigs() as RouterResult.Success
+        assertEquals("True & Active", wifi.data.single().ssid)
+        assertEquals("fixture'key", wifi.data.single().password)
+        val devices = driver.getConnectedDevices() as RouterResult.Success
+        assertEquals(listOf("192.168.1.12", "192.168.1.24"), devices.data.map { it.ipAddress })
+
+        assertEquals("/", server.takeRequest().path)
+        assertEquals("/login.gch", server.takeRequest().path)
+        val login = server.takeRequest()
+        assertEquals("/authenticate.gch", login.path)
+        assertEquals("POST", login.method)
+        assertTrue(login.body.readUtf8().contains("Frm_Logintoken=55"))
+        assertEquals("/home.gch", server.takeRequest().path)
+        val wlan = server.takeRequest()
+        assertEquals("session=fixture", wlan.getHeader("Cookie"))
+        assertTrue(wlan.path.orEmpty().contains("net_wlan_conf_t.gch"))
+        assertTrue(server.takeRequest().path.orEmpty().contains("net_wlan_security_t.gch"))
+        assertTrue(driver.getDebugSummary().contains("HTTP 200"))
+        assertTrue(!driver.getDebugSummary().contains("fixture"))
+    }
+
+    @Test
+    fun zteLegacy_rejectsAnUnconfirmedLoginEvenWhenTheBodyMentionsGetpage() = runTest {
+        server.enqueue(MockResponse().setBody("Frm_Logintoken='55'"))
+        server.enqueue(MockResponse().setBody("Public error page for getpage.gch"))
+
+        val result = ZteLegacyDriver().login(baseUrl(), testClient(), "admin", "fixture-admin")
+
+        assertTrue(result is RouterResult.Error)
+        assertEquals(2, server.requestCount)
+    }
+
+    @Test
     fun tpLink_dedupsDevices_andValidatesRebootHttpCode() = runTest {
         var allowReboot = false
 

@@ -44,7 +44,7 @@ class InMemoryCookieJar : CookieJar {
         val now = System.currentTimeMillis()
         synchronized(list) {
             list.removeAll { it.expiresAt < now }
-            return list.toList()
+            return list.filter { it.matches(url) }
         }
     }
 
@@ -90,6 +90,11 @@ object RouterHttpClientFactory {
             .allEnabledCipherSuites()
             .build()
 
+        val tls12Spec = ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
+            .tlsVersions(TlsVersion.TLS_1_2)
+            .allEnabledCipherSuites()
+            .build()
+
         @Suppress("DEPRECATION")
         val tls10Spec = ConnectionSpec.Builder(ConnectionSpec.COMPATIBLE_TLS)
             .tlsVersions(TlsVersion.TLS_1_0, TlsVersion.TLS_1_1)
@@ -105,7 +110,7 @@ object RouterHttpClientFactory {
         val specs = if (forceTls10) {
             listOf(tls10OnlySpec, ConnectionSpec.CLEARTEXT)
         } else {
-            listOf(compatAllSpec, tls10Spec, ConnectionSpec.CLEARTEXT)
+            listOf(compatAllSpec, tls12Spec, tls10Spec, ConnectionSpec.CLEARTEXT)
         }
 
         val builder = OkHttpClient.Builder()

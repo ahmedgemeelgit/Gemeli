@@ -176,17 +176,6 @@ class RouterDetector(
         RouterResult.Success(detected)
     }
 
-    private fun extractClientRedirectTarget(html: String, currentUrl: String): String? {
-        val base = currentUrl.toHttpUrlOrNull() ?: return null
-        val metaMatch = META_REFRESH_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim()
-        val jsMatch = JS_REDIRECT_REGEX.find(html)?.groupValues?.getOrNull(3)?.trim()
-            ?: JS_REPLACE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim()
-
-        val rawTarget = (metaMatch ?: jsMatch)?.takeIf { it.isNotBlank() && it != "/" && it != "#" } ?: return null
-        val resolved = base.resolve(rawTarget) ?: return null
-        return if (resolved.host == base.host) resolved.toString() else null
-    }
-
     private data class HttpProbeResponse(
         val code: Int,
         val headers: Map<String, String>,
@@ -264,6 +253,17 @@ class RouterDetector(
         private val GENERIC_TITLES = setOf("login", "router", "index", "home", "welcome", "gateway", "web")
         private val SSL_PORT_REGEX = Regex("""var\s+SSLPort\s*=\s*['"](\d+)['"]""", RegexOption.IGNORE_CASE)
 
+        internal fun extractClientRedirectTarget(html: String, currentUrl: String): String? {
+            val base = currentUrl.toHttpUrlOrNull() ?: return null
+            val metaMatch = META_REFRESH_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim()
+            val jsMatch = JS_REDIRECT_REGEX.find(html)?.groupValues?.getOrNull(3)?.trim()
+                ?: JS_REPLACE_REGEX.find(html)?.groupValues?.getOrNull(1)?.trim()
+
+            val rawTarget = (metaMatch ?: jsMatch)?.takeIf { it.isNotBlank() && it != "/" && it != "#" } ?: return null
+            val resolved = base.resolve(rawTarget) ?: return null
+            return if (resolved.host == base.host) resolved.toString() else null
+        }
+
         fun extractJsHttpsUpgradeBase(html: String, gatewayIp: String): String? {
             if (!html.contains("SSLPort", ignoreCase = true) ||
                 (!html.contains("SSLHostIp", ignoreCase = true) && !html.contains("https://", ignoreCase = true))
@@ -310,7 +310,7 @@ class RouterDetector(
         ): String {
             val p = detected.probeSnapshot
             val safeHeaders = p.headers
-                .filterKeys { it !in setOf("set-cookie", "cookie", "authorization") }
+                .filterKeys { it.lowercase() in setOf("server", "content-type") }
                 .entries
                 .joinToString("\n") { "  ${it.key}: ${it.value}" }
 
@@ -324,10 +324,6 @@ class RouterDetector(
                 appendLine("Title: ${p.title}")
                 appendLine("SafeHeaders:")
                 appendLine(safeHeaders)
-                if (!p.hostInfoBody.isNullOrBlank()) {
-                    appendLine("HostInfoSnippet:")
-                    appendLine(p.hostInfoBody.take(600))
-                }
                 if (p.extraProbes.isNotEmpty()) {
                     appendLine("ExtraPaths: ${p.extraProbes.keys.joinToString(", ")}")
                 }
@@ -335,8 +331,9 @@ class RouterDetector(
                     appendLine("DriverTrace:")
                     appendLine(driverDebugTrace)
                 }
-                appendLine("BodyMarkersSnippet:")
-                appendLine(p.bodySnippet.take(1200))
+                val markers = listOf("Frm_Logintoken", "getpage.gch", "SSLPort", "ZXHN")
+                    .filter { p.bodySnippet.contains(it, ignoreCase = true) }
+                appendLine("BodyMarkers: ${markers.joinToString(", ")}")
             }
         }
     }

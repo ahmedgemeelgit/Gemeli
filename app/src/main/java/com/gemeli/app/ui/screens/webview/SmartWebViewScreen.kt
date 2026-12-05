@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import android.net.http.SslError
 import android.webkit.SslErrorHandler
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
@@ -41,7 +43,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.gemeli.app.core.network.PrivateIpGuard
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
+import java.io.IOException
+import java.net.URLConnection
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -50,6 +57,7 @@ fun SmartWebViewScreen(
     gatewayIp: String,
     username: String,
     password: String,
+    routerClient: OkHttpClient? = null,
     onBack: () -> Unit
 ) {
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
@@ -119,23 +127,25 @@ fun SmartWebViewScreen(
                     modifier = Modifier.weight(1f)
                 )
 
-                FilledTonalButton(
-                    onClick = injectAutoFill,
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.AutoFixHigh,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "ملء تلقائي",
-                        maxLines = 1,
-                        softWrap = false,
-                        style = MaterialTheme.typography.labelMedium
-                    )
+                if (routerClient == null) {
+                    FilledTonalButton(
+                        onClick = injectAutoFill,
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoFixHigh,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "ملء تلقائي",
+                            maxLines = 1,
+                            softWrap = false,
+                            style = MaterialTheme.typography.labelMedium
+                        )
+                    }
                 }
 
                 IconButton(onClick = { webViewRef?.reload() }) {
@@ -144,6 +154,13 @@ fun SmartWebViewScreen(
             }
 
             HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            if (routerClient != null) {
+                Text(
+                    text = "عرض صفحة الراوتر. تسجيل الدخول والتعديلات من شاشات Gemeli.",
+                    style = MaterialTheme.typography.bodySmall,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                )
+            }
 
             AndroidView(
                 factory = { context ->
@@ -152,6 +169,7 @@ fun SmartWebViewScreen(
                         settings.domStorageEnabled = true
                         settings.builtInZoomControls = true
                         settings.displayZoomControls = false
+                        if (routerClient != null) settings.cacheMode = WebSettings.LOAD_NO_CACHE
                         webViewClient = object : WebViewClient() {
                             override fun shouldOverrideUrlLoading(
                                 view: WebView?,
@@ -159,6 +177,13 @@ fun SmartWebViewScreen(
                             ): Boolean {
                                 val host = request?.url?.host ?: return true
                                 return !(host == gatewayIp && PrivateIpGuard.isPrivateLanIp(host))
+                            }
+
+                            override fun shouldInterceptRequest(
+                                view: WebView,
+                                request: WebResourceRequest
+                            ): WebResourceResponse? = routerClient?.let {
+                                loadRouterResource(it, request, gatewayIp)
                             }
 
                             @SuppressLint("WebViewClientOnReceivedSslError")
@@ -177,7 +202,7 @@ fun SmartWebViewScreen(
 
                             override fun onPageFinished(view: WebView?, url: String?) {
                                 super.onPageFinished(view, url)
-                                if (username.isNotBlank() || password.isNotBlank()) {
+                                if (routerClient == null && (username.isNotBlank() || password.isNotBlank())) {
                                     injectAutoFill()
                                 }
                             }
@@ -191,3 +216,46 @@ fun SmartWebViewScreen(
         }
     }
 }
+
+private fun loadRouterResource(
+    client: OkHttpClient,
+    request: WebResourceRequest,
+    gatewayIp: String
+): WebResourceResponse {
+    val url = request.url.toString().toHttpUrlOrNull()
+    if (url == null || url.host != gatewayIp || !PrivateIpGuard.isPrivateLanIp(url.host)) {
+        return pageMessage(403, "Forbidden", "العنوان خارج صفحة الراوتر")
+    }
+    if (request.method != "GET") {
+        return pageMessage(405, "Method Not Allowed", "ارجع لتسجيل الدخول والتعديلات من شاشات Gemeli")
+    }
+
+    return try {
+        val response = client.newCall(Request.Builder().url(url).build()).execute()
+        val body = response.body
+        if (body == null || response.code in 300..399) {
+            response.close()
+            return pageMessage(502, "Bad Gateway", "تعذر تحميل محتوى الراوتر")
+        }
+        val type = body.contentType()
+        val mime = type?.let { "${it.type}/${it.subtype}" }
+            ?: URLConnection.guessContentTypeFromName(url.encodedPath)
+            ?: "application/octet-stream"
+        val headers = response.headers.toMultimap()
+            .filterKeys { it.lowercase() !in setOf("set-cookie", "transfer-encoding", "content-encoding", "content-length", "connection") }
+            .mapValues { (_, values) -> values.joinToString(", ") }
+        WebResourceResponse(
+            mime,
+            type?.charset()?.name(),
+            response.code,
+            response.message.ifBlank { "Router response" },
+            headers,
+            body.byteStream()
+        )
+    } catch (_: IOException) {
+        pageMessage(502, "Bad Gateway", "تعذر الاتصال بصفحة الراوتر. جرّب تسجيل الدخول من التطبيق وانسخ التقرير لو المشكلة مستمرة.")
+    }
+}
+
+private fun pageMessage(code: Int, reason: String, text: String): WebResourceResponse =
+    WebResourceResponse("text/plain", "UTF-8", code, reason, emptyMap(), text.byteInputStream())

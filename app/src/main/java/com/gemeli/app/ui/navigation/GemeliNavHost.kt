@@ -4,6 +4,10 @@ import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import com.gemeli.app.core.security.AppPreferences
 import com.gemeli.app.core.security.RouterProfile
@@ -29,6 +33,7 @@ fun GemeliAppContent(
     canUseBiometrics: Boolean,
     viewModel: GemeliViewModel
 ) {
+    var routerPageBack by rememberSaveable { mutableStateOf(AppScreen.LOGIN) }
     BackHandler(
         enabled = uiState.currentScreen in setOf(
             AppScreen.WIFI_SETTINGS,
@@ -57,7 +62,10 @@ fun GemeliAppContent(
             onChangeGatewayIp = viewModel::updateGatewayAndRediscover,
             onRediscover = { viewModel.startDiscovery(skipAutoLogin = true) },
             onOpenPreview = viewModel::enterDemoPreview,
-            onOpenFallbackWebView = { viewModel.navigateTo(AppScreen.WEBVIEW) },
+            onOpenFallbackWebView = {
+                routerPageBack = AppScreen.LOGIN
+                viewModel.navigateTo(AppScreen.WEBVIEW)
+            },
             onCopyDiagnostic = viewModel::copyDiagnosticReport,
             onBannerShown = viewModel::clearBanner
         )
@@ -68,7 +76,10 @@ fun GemeliAppContent(
             onOpenWifiSettings = { viewModel.navigateTo(AppScreen.WIFI_SETTINGS) },
             onOpenDevices = { viewModel.navigateTo(AppScreen.DEVICES) },
             onOpenReboot = viewModel::showRebootDialog,
-            onOpenWebView = { viewModel.navigateTo(AppScreen.WEBVIEW) },
+            onOpenWebView = {
+                routerPageBack = AppScreen.DASHBOARD
+                viewModel.navigateTo(AppScreen.WEBVIEW)
+            },
             onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
             onBannerShown = viewModel::clearBanner
         )
@@ -95,14 +106,10 @@ fun GemeliAppContent(
             gatewayIp = uiState.detectedRouter?.gatewayIp ?: "192.168.1.1",
             username = uiState.loginUsername,
             password = uiState.loginPassword,
+            routerClient = viewModel.routerPageClient,
             onBack = {
-                if (uiState.activeDriver != null && !uiState.isDemoMode) {
-                    viewModel.navigateTo(AppScreen.DASHBOARD)
-                } else if (uiState.isDemoMode) {
-                    viewModel.navigateTo(AppScreen.DASHBOARD)
-                } else {
-                    viewModel.navigateTo(AppScreen.LOGIN)
-                }
+                viewModel.navigateTo(routerPageBack)
+                routerPageBack = AppScreen.LOGIN
             }
         )
 

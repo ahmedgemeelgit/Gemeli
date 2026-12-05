@@ -44,7 +44,6 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 
 enum class AppScreen {
@@ -93,6 +92,9 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
     private var activeClient: OkHttpClient? = null
     private val cookieJar = InMemoryCookieJar()
 
+    val routerPageClient: OkHttpClient?
+        get() = activeClient.takeIf { _uiState.value.activeDriver is ZteLegacyDriver }
+
     val appPreferences: StateFlow<AppPreferences> = credentialStore.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.Eagerly, AppPreferences())
 
@@ -131,6 +133,8 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                     currentScreen = AppScreen.DISCOVERY,
                     isDiscovering = true,
                     isDemoMode = false,
+                    wifiConfigs = emptyList(),
+                    connectedDevices = emptyList(),
                     loginError = null,
                     statusBanner = null
                 )
@@ -186,7 +190,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                     }
 
                     if (!skipAutoLogin && saved != null && !chosenOption.isFallback && driver != null) {
-                        loginToRouter(saved.username, saved.password, save = true, autoAttempt = true)
+                        loginToRouter(saved.username, saved.password, save = true)
                     } else {
                         _uiState.update { it.copy(currentScreen = AppScreen.LOGIN) }
                     }
@@ -255,6 +259,8 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                     wifiInfo = wifi.copy(gatewayIp = cleanIp),
                     detectedRouter = manualDetected,
                     activeDriver = driver,
+                    wifiConfigs = emptyList(),
+                    connectedDevices = emptyList(),
                     loginUsername = savedForModel?.username ?: "admin",
                     loginPassword = savedForModel?.password ?: "",
                     currentScreen = AppScreen.LOGIN,
@@ -392,8 +398,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
     fun loginToRouter(
         username: String = _uiState.value.loginUsername,
         password: String = _uiState.value.loginPassword,
-        save: Boolean = _uiState.value.saveCredentials,
-        autoAttempt: Boolean = false
+        save: Boolean = _uiState.value.saveCredentials
     ) {
         val detected = _uiState.value.detectedRouter ?: return
         val selectedModel = _uiState.value.selectedModel
@@ -444,22 +449,32 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
             val client = activeClient ?: buildClientForGateway(detected.gatewayIp)
             val trimmedUsername = username.trim()
             var result = driver.login(detected.baseUrl, client, trimmedUsername, password)
+            var loginProbe = (driver as? ZteLegacyDriver)?.loginProbe
             if (driver is ZteLegacyDriver &&
                 result is RouterResult.Error &&
                 result.technicalDetail == ZteLegacyDriver.LOGIN_PAGE_UNREACHABLE
             ) {
-                val legacyClient = createClientForGateway(detected.gatewayIp, forceTls10 = true)
-                val httpsBase = detected.baseUrl.toHttpUrl().newBuilder().scheme("https").build()
-                result = driver.login(httpsBase.toString(), legacyClient, trimmedUsername, password)
-                if (result is RouterResult.Success) activeClient = legacyClient
+                val httpsUrl = driver.legacyLoginUrl
+                if (httpsUrl != null) {
+                    val legacyClient = createClientForGateway(detected.gatewayIp, forceTls10 = true)
+                    result = driver.login(httpsUrl.toString(), legacyClient, trimmedUsername, password)
+                    if (result is RouterResult.Success) activeClient = legacyClient
+                    loginProbe = driver.loginProbe ?: loginProbe
+                }
             }
 
+            val observed = loginProbe?.let { probe ->
+                detected.copy(baseUrl = probe.baseUrl, probeSnapshot = probe)
+            }
             when (result) {
                 is RouterResult.Success -> {
                     _uiState.update {
                         it.copy(
                             isLoggingIn = false,
-                            currentScreen = AppScreen.DASHBOARD
+                            currentScreen = AppScreen.DASHBOARD,
+                            wifiConfigs = emptyList(),
+                            connectedDevices = emptyList(),
+                            detectedRouter = observed ?: it.detectedRouter
                         )
                     }
                     refreshDashboardData()
@@ -469,7 +484,8 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                         it.copy(
                             isLoggingIn = false,
                             currentScreen = AppScreen.LOGIN,
-                            loginError = if (autoAttempt) "البيانات المحفوظة متغيرّة أو الموديل مختلف — اتأكد وجرب تاني" else result.userMessageAr
+                            loginError = result.userMessageAr,
+                            detectedRouter = observed ?: it.detectedRouter
                         )
                     }
                 }

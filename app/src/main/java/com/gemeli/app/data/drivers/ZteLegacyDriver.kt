@@ -4,6 +4,7 @@ import com.gemeli.app.domain.router.ConnectedDevice
 import com.gemeli.app.domain.router.ConnectionType
 import com.gemeli.app.domain.router.ProbeSnapshot
 import com.gemeli.app.domain.router.RouterCapabilities
+import com.gemeli.app.domain.router.RouterDetector
 import com.gemeli.app.domain.router.RouterDriver
 import com.gemeli.app.domain.router.RouterResult
 import com.gemeli.app.domain.router.WifiBand
@@ -11,6 +12,8 @@ import com.gemeli.app.domain.router.WifiBandConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.IOException
@@ -36,8 +39,14 @@ class ZteLegacyDriver : RouterDriver {
     private var lastUsername: String = ""
     private var lastPassword: String = ""
     private val debugLog = mutableListOf<String>()
+    internal var loginProbe: ProbeSnapshot? = null
+        private set
+    internal var legacyLoginUrl: HttpUrl? = null
+        private set
 
-    override fun getDebugSummary(): String = debugLog.takeLast(16).joinToString("\n")
+    override fun getDebugSummary(): String = synchronized(debugLog) {
+        debugLog.takeLast(16).joinToString("\n")
+    }
 
     override fun matches(probe: ProbeSnapshot): Boolean {
         val gch = probe.extraProbes["/getpage.gch"].orEmpty()
@@ -69,15 +78,17 @@ class ZteLegacyDriver : RouterDriver {
         username: String,
         password: String
     ): RouterResult<Unit> = withContext(Dispatchers.IO) {
-        val rootFetch = fetchPage(client, "${baseUrl.trimEnd('/')}/")
+        loginProbe = null
+        legacyLoginUrl = null
+        val startUrl = baseUrl.toHttpUrlOrNull()
+        val loginPage = startUrl?.let { findLoginPage(client, it) }
             ?: return@withContext RouterResult.Error(
                 "مش قادرين نوصل لصفحة تسجيل دخول الراوتر",
                 technicalDetail = LOGIN_PAGE_UNREACHABLE
             )
-        val resolvedBase = rootFetch.finalBaseUrl
-        this@ZteLegacyDriver.baseUrl = resolvedBase
-        this@ZteLegacyDriver.client = client
-        val token = extractLoginToken(rootFetch.body)
+        val target = loginFormTarget(loginPage)
+            ?: return@withContext RouterResult.Error("عنوان تسجيل الدخول اللي رجّعه الراوتر غير مدعوم")
+        val token = extractLoginToken(loginPage.body)
 
         val form = FormBody.Builder()
             .add("Username", username)
@@ -86,31 +97,45 @@ class ZteLegacyDriver : RouterDriver {
             .apply { if (token.isNotBlank()) add("Frm_Logintoken", token) }
             .build()
 
-        val resp = runCatching {
-            client.newCall(
+        val loginClient = client.newBuilder().followSslRedirects(false).build()
+        val response = try {
+            loginClient.newCall(
                 Request.Builder()
-                    .url("$resolvedBase/")
-                    .header("Referer", "$resolvedBase/")
+                    .url(target)
+                    .header("Referer", loginPage.url.toString())
                     .post(form)
                     .build()
-            ).execute().use { r ->
-                val b = r.body?.string().orEmpty()
-                logTrace("POST / (login) -> HTTP ${r.code} (${b.length} chars)")
-                b
+            ).execute().use { response ->
+                logTrace("POST login ${target.redact()} -> HTTP ${response.code}")
+                PageResult(response.request.url, response.code, response.body?.string().orEmpty(), response.header("Location"))
             }
-        }.getOrNull() ?: return@withContext RouterResult.Error("مش قادرين ندخل على الراوتر")
+        } catch (error: IOException) {
+            logTrace("POST login ${target.redact()} -> ${error.javaClass.simpleName}")
+            return@withContext RouterResult.Error("الاتصال بالراوتر انقطع أثناء تسجيل الدخول")
+        }
 
-        val stillLogin = isLoginPage(resp)
-        val hasAuthenticatedBody = resp.contains("getpage.gch", ignoreCase = true) ||
-            resp.contains("top_menu", ignoreCase = true) ||
-            resp.contains("status_dev", ignoreCase = true)
-
-        if (stillLogin || !hasAuthenticatedBody) {
-            RouterResult.Error("اليوزر أو الباسورد غلط، راجعهم من ضهر الراوتر")
+        val landed = if (response.code in 200..299 && !isLoginPage(response.body) && !hasSessionPage(response.body)) {
+            RouterDetector.extractClientRedirectTarget(response.body, response.url.toString())
+                ?.let { sameRouterUrl(response.url, it) }
+                ?.let { fetchPage(loginClient, it.toString()) }
+                ?: response
         } else {
-            lastUsername = username
-            lastPassword = password
-            RouterResult.Success(Unit)
+            response
+        }
+        val status = landed.code
+        val body = landed.body
+        when {
+            status in listOf(401, 403) || isLoginPage(body) ->
+                RouterResult.Error("الراوتر رفض تسجيل الدخول. راجع اليوزر والباسورد")
+            status !in 200..299 || !hasSessionPage(body) ->
+                RouterResult.Error("الراوتر ما أكدش تسجيل الدخول (HTTP $status)")
+            else -> {
+                this@ZteLegacyDriver.baseUrl = loginPage.origin
+                this@ZteLegacyDriver.client = client
+                lastUsername = username
+                lastPassword = password
+                RouterResult.Success(Unit)
+            }
         }
     }
 
@@ -126,16 +151,18 @@ class ZteLegacyDriver : RouterDriver {
         fun fetchAndParse(): List<WifiBandConfig>? {
             val html = getString(c, "$baseUrl/getpage.gch?pid=1002&nextpage=net_wlan_conf_t.gch") ?: return null
             if (isLoginPage(html)) return null
-            val ssid = extractJsAssign(html, "ESSID") ?: return null
-            val pass = extractJsAssign(html, "KeyPassphrase") ?: ""
-            val hidden = extractJsAssign(html, "ESSIDHideEnable") == "1"
-            val maxClients = extractJsAssign(html, "MaxUserNum")?.toIntOrNull()?.coerceIn(1, 32) ?: 16
+            val ssid = (readField(html, "ESSID") ?: readField(html, "SSID"))
+                ?.takeIf(String::isNotBlank) ?: return null
+            val pass = readWifiKey(html) ?: readSeparateWifiKey(c, html, ssid)
+            logTrace("WLAN reply: SSID field present, password field readable=${pass != null}")
+            val hidden = readField(html, "ESSIDHideEnable") == "1"
+            val maxClients = readField(html, "MaxUserNum")?.toIntOrNull()?.coerceIn(1, 32) ?: 16
             return listOf(
                 WifiBandConfig(
                     band = WifiBand.BAND_2_4GHZ,
                     enabled = true,
                     ssid = ssid,
-                    password = pass,
+                    password = pass.orEmpty(),
                     isHidden = hidden,
                     maxClients = maxClients,
                     maxClientsLimit = 32
@@ -207,29 +234,26 @@ class ZteLegacyDriver : RouterDriver {
                 "$baseUrl/getpage.gch?pid=1002&nextpage=net_dhcp_dynamic_t.gch",
                 "$baseUrl/getpage.gch?pid=1002&nextpage=status_lan_info_t.gch"
             )
-            var fallbackHtml: String? = null
             for (url in candidateUrls) {
                 val html = getString(c, url) ?: continue
                 if (isLoginPage(html)) continue
-                fallbackHtml = html
-
-                val ips = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}\b""").findAll(html).map { it.value }.distinct().toList()
-                val macs = Regex("""\b([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b""").findAll(html).map { it.value }.distinct().toList()
-                val count = maxOf(ips.size, macs.size)
-                if (count > 0) {
-                    val raw = (0 until count).map { i ->
-                        ConnectedDevice(
-                            id = macs.getOrElse(i) { "$i" },
-                            name = "جهاز متصل ${i + 1}",
-                            ipAddress = ips.getOrElse(i) { "—" },
-                            macAddress = macs.getOrElse(i) { "—" },
-                            connectionType = ConnectionType.WIFI_2_4G
-                        )
-                    }
-                    return DriverNetHelper.deduplicateDevices(raw)
-                }
+                val rows = Regex("""<tr\b[^>]*>(.*?)</tr>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                val ipAddress = Regex("""\b\d{1,3}(?:\.\d{1,3}){3}\b""")
+                val macAddress = Regex("""\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b""")
+                val devices = rows.findAll(html).mapNotNull { row ->
+                    val ip = ipAddress.find(row.groupValues[1])?.value ?: return@mapNotNull null
+                    val mac = macAddress.find(row.groupValues[1])?.value ?: return@mapNotNull null
+                    ConnectedDevice(
+                        id = mac,
+                        name = "جهاز متصل",
+                        ipAddress = ip,
+                        macAddress = mac,
+                        connectionType = ConnectionType.UNKNOWN
+                    )
+                }.toList()
+                if (devices.isNotEmpty()) return DriverNetHelper.deduplicateDevices(devices)
             }
-            return if (fallbackHtml != null) emptyList() else null
+            return null
         }
 
         fetchAndParse()?.let { return@withContext RouterResult.Success(it) }
@@ -243,6 +267,9 @@ class ZteLegacyDriver : RouterDriver {
         val current = getWifiConfigs()
         if (current is RouterResult.Error) return current
         val cfg = (current as RouterResult.Success).data.first()
+        if (cfg.password.isBlank()) {
+            return RouterResult.Error("الراوتر ما رجعش باسورد الشبكة. دخّله في إعدادات الواي فاي قبل الحفظ")
+        }
         return updateWifiConfig(cfg.copy(maxClients = maxClients))
     }
 
@@ -298,6 +325,7 @@ class ZteLegacyDriver : RouterDriver {
     }
 
     private fun extractLoginToken(html: String): String {
+        readInput(html, "Frm_Logintoken")?.takeIf(String::isNotBlank)?.let { return it }
         val getObjMatch = Regex("""getObj\(\s*["']Frm_Logintoken["']\s*\)\.value\s*=\s*["'](\d+)["']""")
             .find(html)?.groupValues?.getOrNull(1)
         if (!getObjMatch.isNullOrBlank()) return getObjMatch
@@ -310,7 +338,7 @@ class ZteLegacyDriver : RouterDriver {
             (body.contains("Password", ignoreCase = true) && body.contains("Username", ignoreCase = true))
     }
 
-    private fun logTrace(entry: String) {
+    private fun logTrace(entry: String) = synchronized(debugLog) {
         DriverNetHelper.trace("GemeliZteLegacy", debugLog, entry)
     }
 
@@ -318,41 +346,127 @@ class ZteLegacyDriver : RouterDriver {
         internal const val LOGIN_PAGE_UNREACHABLE = "ZTE legacy login page unavailable"
     }
 
-    private data class PageResult(val finalBaseUrl: String, val body: String)
+    private data class PageResult(
+        val url: HttpUrl,
+        val code: Int,
+        val body: String,
+        val location: String?
+    ) {
+        val origin: String
+            get() = url.newBuilder().encodedPath("/").query(null).fragment(null)
+                .username("").password("").build().toString().removeSuffix("/")
+    }
 
-    private fun fetchPage(c: OkHttpClient, url: String): PageResult? = runCatching {
-        c.newCall(
-            Request.Builder()
-                .url(url)
-                .header("Referer", "$baseUrl/")
-                .get()
-                .build()
-        ).execute().use { resp ->
-            val body = if (resp.isSuccessful) resp.body?.string() else null
-            logTrace("GET ${url.removePrefix(baseUrl)} -> HTTP ${resp.code} (${body?.length ?: 0} chars)")
-            if (body == null) {
-                null
-            } else {
-                val u = resp.request.url
-                val portSuffix = if ((u.scheme == "http" && u.port != 80) || (u.scheme == "https" && u.port != 443)) {
-                    ":${u.port}"
-                } else {
-                    ""
-                }
-                PageResult("${u.scheme}://${u.host}$portSuffix", body)
+    private fun findLoginPage(client: OkHttpClient, start: HttpUrl): PageResult? {
+        val probeClient = client.newBuilder().followRedirects(false).build()
+        var url = start
+        val visited = mutableSetOf<HttpUrl>()
+        repeat(4) {
+            if (!visited.add(url)) return null
+            if (url.isHttps) legacyLoginUrl = url
+            val page = fetchPage(probeClient, url.toString())
+            if (page != null) {
+                loginProbe = ProbeSnapshot(
+                    gatewayIp = start.host,
+                    baseUrl = page.origin,
+                    statusCode = page.code,
+                    headers = emptyMap(),
+                    title = "",
+                    bodySnippet = ""
+                )
+                if (page.code in 200..299 && isLoginPage(page.body)) return page
+            }
+
+            val redirect = page?.let {
+                it.location?.takeIf { _ -> it.code in 300..399 }
+                    ?: RouterDetector.extractClientRedirectTarget(it.body, it.url.toString())
+                    ?: if (!it.url.isHttps) RouterDetector.extractJsHttpsUpgradeBase(it.body, start.host) else null
+            }
+
+            url = when {
+                redirect != null -> sameRouterUrl(url, redirect) ?: return null
+                !url.isHttps && (page == null || page.code < 500) -> url.newBuilder().scheme("https").build()
+                else -> return null
             }
         }
-    }.getOrNull()
+        return null
+    }
 
-    private fun getString(c: OkHttpClient, url: String): String? = fetchPage(c, url)?.body
+    private fun sameRouterUrl(from: HttpUrl, target: String): HttpUrl? =
+        from.resolve(target)?.takeIf { url ->
+            url.host == from.host && (!from.isHttps || url.isHttps) &&
+                url.username.isEmpty() && url.password.isEmpty()
+        }
+
+    private fun loginFormTarget(page: PageResult): HttpUrl? {
+        val form = Regex("""<form\b([^>]*)>(.*?)</form>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .findAll(page.body).firstOrNull { isLoginPage(it.groupValues[2]) }
+        val action = form?.let { attribute(it.groupValues[1], "action") }
+        return if (action.isNullOrBlank()) page.url else sameRouterUrl(page.url, action)
+    }
+
+    private fun hasSessionPage(body: String): Boolean = listOf("top_menu", "status_dev", "net_wlan")
+        .any { body.contains(it, ignoreCase = true) }
+
+    private fun fetchPage(client: OkHttpClient, url: String): PageResult? {
+        val requestUrl = url.toHttpUrlOrNull() ?: return null
+        return try {
+            val request = Request.Builder().url(requestUrl).apply {
+                if (baseUrl.isNotBlank()) header("Referer", "$baseUrl/")
+            }.get().build()
+            client.newCall(request).execute().use { response ->
+                val transport = response.handshake?.let { " ${it.tlsVersion.javaName}/${it.cipherSuite.javaName}" }.orEmpty()
+                logTrace("GET ${requestUrl.redact()} -> HTTP ${response.code}$transport")
+                PageResult(response.request.url, response.code, response.body?.string().orEmpty(), response.header("Location"))
+            }
+        } catch (error: IOException) {
+            logTrace("GET ${requestUrl.redact()} -> ${error.javaClass.simpleName}")
+            null
+        }
+    }
+
+    private fun getString(client: OkHttpClient, url: String): String? =
+        fetchPage(client, url)?.takeIf { it.code in 200..299 }?.body
+
+    private fun readWifiKey(html: String): String? =
+        sequenceOf("KeyPassphrase", "PreSharedKey", "WPAKey")
+            .mapNotNull { readField(html, it) }
+            .firstOrNull { it.isNotBlank() && !it.all { ch -> ch == '*' || ch == '•' } }
+
+    private fun readSeparateWifiKey(client: OkHttpClient, configPage: String, ssid: String): String? {
+        // Accept a separate security page only when it explicitly identifies the same SSID.
+        val link = Regex("""getpage\.gch\?pid=1002(?:&amp;|&)nextpage=(net_wlan_(?:security|secrity)_t\.gch)""", RegexOption.IGNORE_CASE)
+            .find(configPage)?.groupValues?.get(1) ?: return null
+        val security = getString(client, "$baseUrl/getpage.gch?pid=1002&nextpage=$link") ?: return null
+        if (isLoginPage(security) || (readField(security, "ESSID") ?: readField(security, "SSID")) != ssid) return null
+        return readWifiKey(security)
+    }
+
+    private fun readField(html: String, key: String): String? = extractJsAssign(html, key) ?: readInput(html, key)
+
+    private fun readInput(html: String, key: String): String? =
+        Regex("""<input\b[^>]*>""", RegexOption.IGNORE_CASE).findAll(html).firstNotNullOfOrNull { input ->
+            val tag = input.value
+            val field = attribute(tag, "name") ?: attribute(tag, "id")
+            if (field.equals(key, ignoreCase = true)) attribute(tag, "value") else null
+        }
+
+    private fun attribute(tag: String, name: String): String? =
+        Regex("""\s${Regex.escape(name)}\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""", RegexOption.IGNORE_CASE)
+            .find(tag)?.groups?.let { groups -> (1..3).firstNotNullOfOrNull { groups[it]?.value } }
+            ?.replace("&quot;", "\"")?.replace("&#39;", "'")?.replace("&lt;", "<")
+            ?.replace("&gt;", ">")?.replace("&amp;", "&")
 
     private fun extractJsAssign(html: String, key: String): String? {
         val escaped = Regex.escape(key)
+        val literal = """(?:"([^"]*)"|'([^']*)')"""
         val patterns = listOf(
-            Regex("""Transfer_meaning\(\s*["']$escaped["']\s*,\s*["']([^"']*)["']\s*\)"""),
-            Regex("""getObj\(\s*["']$escaped["']\s*\)\.value\s*=\s*["']([^"']*)["']"""),
-            Regex("""$escaped["']?\s*[,:=]\s*["']([^"']*)["']""")
+            Regex("""Transfer_meaning\(\s*["']$escaped["']\s*,\s*$literal\s*\)"""),
+            Regex("""getObj\(\s*["']$escaped["']\s*\)\.value\s*=\s*$literal"""),
+            Regex("""(?<![\w$])["']?$escaped["']?\s*[,:=]\s*$literal""")
         )
-        return patterns.firstNotNullOfOrNull { it.find(html)?.groupValues?.getOrNull(1) }
+        return patterns.firstNotNullOfOrNull { regex ->
+            regex.find(html)?.groups?.let { groups -> groups[1]?.value ?: groups[2]?.value }
+        }
     }
 }
