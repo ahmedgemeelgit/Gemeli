@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Android XML network_security_config does not support RFC1918 CIDR ranges.
+  Strict local-LAN-only enforcement (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16)
+  is enforced inside RouterHttpClientFactory's PrivateIpGuard interceptor and SmartWebViewScreen.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
