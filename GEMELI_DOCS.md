@@ -151,7 +151,9 @@ UI Layer (Jetpack Compose - RTL - عربي مصري)
   ```
   مسار الـ APK الناتج:
   `app\build\outputs\apk\debug\app-debug.apk`
-- **بناء نسخة Release (محتاج توقيع Keystore قبل النشر):**
+- **بناء نسخة Release للتوزيع:**
+  اضبط متغيرات البيئة `GEMELI_SIGNING_STORE_FILE` و`GEMELI_SIGNING_STORE_PASSWORD` و`GEMELI_SIGNING_KEY_ALIAS` و`GEMELI_SIGNING_KEY_PASSWORD` باستخدام مفتاح توقيع الإصدار المنشور السابق، عشان Android يقبل التحديث فوقه.
   ```powershell
-  .\gradlew.bat assembleRelease
+  .\gradlew.bat testReleaseUnitTest assembleRelease
   ```
+  مسار الـ APK الموقّع: `app\build\outputs\apk\release\app-release.apk`.

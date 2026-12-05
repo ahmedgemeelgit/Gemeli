@@ -11,15 +11,27 @@ android {
     defaultConfig {
         applicationId = "com.gemeli.app"
         minSdk = 28
-        targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.4"
+        // API 35 targeting restricts TLS 1.0, which some local ZTE routers require.
+        targetSdk = 34
+        versionCode = 5
+        versionName = "1.0.5"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    val releaseKeystore = providers.environmentVariable("GEMELI_SIGNING_STORE_FILE").orNull
+    val releaseSigning = releaseKeystore?.let { path ->
+        signingConfigs.create("distribution") {
+            storeFile = rootProject.file(path)
+            storePassword = providers.environmentVariable("GEMELI_SIGNING_STORE_PASSWORD").get()
+            keyAlias = providers.environmentVariable("GEMELI_SIGNING_KEY_ALIAS").get()
+            keyPassword = providers.environmentVariable("GEMELI_SIGNING_KEY_PASSWORD").get()
+        }
+    }
+
     buildTypes {
         release {
+            signingConfig = releaseSigning
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),

@@ -22,6 +22,7 @@ import com.gemeli.app.core.update.AppUpdateInfo
 import com.gemeli.app.core.update.UpdateConfig
 import com.gemeli.app.data.drivers.DemoPreviewDriver
 import com.gemeli.app.data.drivers.DriverRegistry
+import com.gemeli.app.data.drivers.ZteLegacyDriver
 import com.gemeli.app.domain.router.ConnectedDevice
 import com.gemeli.app.domain.router.DetectedRouter
 import com.gemeli.app.domain.router.ProbeSnapshot
@@ -43,6 +44,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 
 enum class AppScreen {
@@ -143,17 +145,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
-            val client = buildClientForGateway(wifi.gatewayIp)
-            var probeResult = detector.detect(wifi.gatewayIp, client)
-            if (probeResult is RouterResult.Error) {
-                val tls10Client = buildClientForGateway(wifi.gatewayIp, forceTls10 = true)
-                val retryProbe = detector.detect(wifi.gatewayIp, tls10Client)
-                if (retryProbe is RouterResult.Success) {
-                    probeResult = retryProbe
-                }
-            }
-
-            when (probeResult) {
+            when (val probeResult = detectRouterAt(wifi.gatewayIp)) {
                 is RouterResult.Error -> {
                     _uiState.update {
                         it.copy(
@@ -284,16 +276,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { it.copy(isDiscovering = true, loginError = null) }
             wifiBinder.bindProcessToWifi()
             val wifi = gatewayDiscovery.inspectCurrentWifi()
-            val client = buildClientForGateway(cleanIp)
-            var probeResult = detector.detect(cleanIp, client)
-            if (probeResult is RouterResult.Error) {
-                val tls10Client = buildClientForGateway(cleanIp, forceTls10 = true)
-                val retryProbe = detector.detect(cleanIp, tls10Client)
-                if (retryProbe is RouterResult.Success) {
-                    probeResult = retryProbe
-                }
-            }
-            when (probeResult) {
+            when (val probeResult = detectRouterAt(cleanIp)) {
                 is RouterResult.Success -> {
                     val detected = probeResult.data
                     val chosenOption = RouterCatalog.findBestMatch(detected.driverId, detected.modelName)
@@ -330,15 +313,31 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun profileKeyFor(wifiKey: String, driverId: String): String = "${wifiKey}_$driverId"
 
-    private fun buildClientForGateway(gatewayIp: String, forceTls10: Boolean = false): OkHttpClient {
+    private suspend fun detectRouterAt(gatewayIp: String): RouterResult<DetectedRouter> {
+        val result = detector.detect(gatewayIp, buildClientForGateway(gatewayIp))
+        if (result is RouterResult.Success) return result
+
+        val legacyClient = createClientForGateway(gatewayIp, forceTls10 = true)
+        val legacyResult = detector.detect(gatewayIp, legacyClient)
+        if (legacyResult is RouterResult.Success) {
+            activeClient = legacyClient
+            return legacyResult
+        }
+        return result
+    }
+
+    private fun buildClientForGateway(gatewayIp: String): OkHttpClient {
         cookieJar.clear()
-        return RouterHttpClientFactory.create(
+        return createClientForGateway(gatewayIp).also { activeClient = it }
+    }
+
+    private fun createClientForGateway(gatewayIp: String, forceTls10: Boolean = false): OkHttpClient =
+        RouterHttpClientFactory.create(
             allowedGatewayHost = gatewayIp,
             wifiSocketFactory = wifiBinder.getWifiSocketFactory(),
             forceTls10 = forceTls10,
             cookieJar = cookieJar
-        ).also { activeClient = it }
-    }
+        )
 
     fun openChangeRouterModel() {
         startDiscovery(skipAutoLogin = true)
@@ -443,22 +442,16 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
             val client = activeClient ?: buildClientForGateway(detected.gatewayIp)
-            var result = driver.login(detected.baseUrl, client, username.trim(), password)
-            if (result is RouterResult.Error &&
-                !result.userMessageAr.contains("غلط") &&
-                (detected.probeSnapshot.statusCode == 0 || result.userMessageAr.contains("الاتصال") || result.userMessageAr.contains("نوصل"))
+            val trimmedUsername = username.trim()
+            var result = driver.login(detected.baseUrl, client, trimmedUsername, password)
+            if (driver is ZteLegacyDriver &&
+                result is RouterResult.Error &&
+                result.technicalDetail == ZteLegacyDriver.LOGIN_PAGE_UNREACHABLE
             ) {
-                val tls10Client = buildClientForGateway(detected.gatewayIp, forceTls10 = true)
-                val retryRes = driver.login(detected.baseUrl, tls10Client, username.trim(), password)
-                if (retryRes is RouterResult.Success) {
-                    result = retryRes
-                } else if (detected.baseUrl.startsWith("http://")) {
-                    val httpsBase = "https://${detected.gatewayIp}"
-                    val httpsRes = driver.login(httpsBase, tls10Client, username.trim(), password)
-                    if (httpsRes is RouterResult.Success) {
-                        result = httpsRes
-                    }
-                }
+                val legacyClient = createClientForGateway(detected.gatewayIp, forceTls10 = true)
+                val httpsBase = detected.baseUrl.toHttpUrl().newBuilder().scheme("https").build()
+                result = driver.login(httpsBase.toString(), legacyClient, trimmedUsername, password)
+                if (result is RouterResult.Success) activeClient = legacyClient
             }
 
             when (result) {

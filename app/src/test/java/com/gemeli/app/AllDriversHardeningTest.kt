@@ -330,6 +330,17 @@ class AllDriversHardeningTest {
     }
 
     @Test
+    fun zteLegacy_doesNotSendCredentialsWhenLoginPageIsUnavailable() = runTest {
+        server.enqueue(MockResponse().setResponseCode(503))
+
+        val result = ZteLegacyDriver().login(baseUrl(), testClient(), "admin", "secret")
+
+        assertEquals(ZteLegacyDriver.LOGIN_PAGE_UNREACHABLE, (result as RouterResult.Error).technicalDetail)
+        assertEquals(1, server.requestCount)
+        assertEquals("GET", server.takeRequest().method)
+    }
+
+    @Test
     fun tpLink_dedupsDevices_andValidatesRebootHttpCode() = runTest {
         var allowReboot = false
 

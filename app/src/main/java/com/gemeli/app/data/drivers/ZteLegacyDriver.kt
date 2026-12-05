@@ -69,17 +69,15 @@ class ZteLegacyDriver : RouterDriver {
         username: String,
         password: String
     ): RouterResult<Unit> = withContext(Dispatchers.IO) {
-        var resolvedBase = baseUrl.trimEnd('/')
+        val rootFetch = fetchPage(client, "${baseUrl.trimEnd('/')}/")
+            ?: return@withContext RouterResult.Error(
+                "مش قادرين نوصل لصفحة تسجيل دخول الراوتر",
+                technicalDetail = LOGIN_PAGE_UNREACHABLE
+            )
+        val resolvedBase = rootFetch.finalBaseUrl
         this@ZteLegacyDriver.baseUrl = resolvedBase
         this@ZteLegacyDriver.client = client
-
-        val rootFetch = fetchPage(client, "$resolvedBase/")
-        if (rootFetch != null && rootFetch.finalBaseUrl.isNotBlank()) {
-            resolvedBase = rootFetch.finalBaseUrl
-            this@ZteLegacyDriver.baseUrl = resolvedBase
-        }
-        val page = rootFetch?.body ?: ""
-        val token = extractLoginToken(page)
+        val token = extractLoginToken(rootFetch.body)
 
         val form = FormBody.Builder()
             .add("Username", username)
@@ -314,6 +312,10 @@ class ZteLegacyDriver : RouterDriver {
 
     private fun logTrace(entry: String) {
         DriverNetHelper.trace("GemeliZteLegacy", debugLog, entry)
+    }
+
+    companion object {
+        internal const val LOGIN_PAGE_UNREACHABLE = "ZTE legacy login page unavailable"
     }
 
     private data class PageResult(val finalBaseUrl: String, val body: String)

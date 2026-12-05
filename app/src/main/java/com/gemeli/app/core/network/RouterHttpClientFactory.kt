@@ -111,6 +111,7 @@ object RouterHttpClientFactory {
         val builder = OkHttpClient.Builder()
             .cookieJar(cookieJar)
             .addInterceptor(lanOnlyInterceptor)
+            .addNetworkInterceptor(lanOnlyInterceptor)
             .protocols(listOf(Protocol.HTTP_1_1))
             .connectionSpecs(specs)
             .connectTimeout(5, TimeUnit.SECONDS)
@@ -172,7 +173,7 @@ private class LegacyTlsSocketFactory(
         if (socket is SSLSocket) {
             val supported = socket.supportedProtocols?.toSet().orEmpty()
             val preferred = if (forceTls10) {
-                if ("TLSv1" in supported) listOf("TLSv1") else listOf("TLSv1", "TLSv1.1")
+                listOf("TLSv1")
             } else {
                 listOf("TLSv1.3", "TLSv1.2", "TLSv1.1", "TLSv1")
             }
@@ -180,11 +181,22 @@ private class LegacyTlsSocketFactory(
             if (enabled.isNotEmpty()) {
                 socket.enabledProtocols = enabled.toTypedArray()
             }
-            val allCiphers = socket.supportedCipherSuites?.filterNot { it.contains("_NULL_", ignoreCase = true) }
-            if (!allCiphers.isNullOrEmpty()) {
-                socket.enabledCipherSuites = allCiphers.toTypedArray()
-            }
+            val compatibleCiphers = socket.supportedCipherSuites.filter { it in legacyCipherSuites }
+            socket.enabledCipherSuites = (socket.enabledCipherSuites.asList() + compatibleCiphers)
+                .distinct()
+                .toTypedArray()
         }
         return socket
+    }
+
+    private companion object {
+        val legacyCipherSuites = setOf(
+            "TLS_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_RSA_WITH_AES_256_CBC_SHA",
+            "TLS_RSA_WITH_3DES_EDE_CBC_SHA",
+            "SSL_RSA_WITH_3DES_EDE_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_128_CBC_SHA",
+            "TLS_ECDHE_RSA_WITH_AES_256_CBC_SHA"
+        )
     }
 }
