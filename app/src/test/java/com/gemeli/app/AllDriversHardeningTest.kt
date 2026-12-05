@@ -432,4 +432,102 @@ class AllDriversHardeningTest {
         assertEquals(1, getCountAfterInitial)
         assertTrue(postedBody.contains("x.X_HW_AssociateNum=22"))
     }
+
+    @Test
+    fun zteModern_handlesLoginEntry_paraNameXml_andAlternateLuaTags() = runTest {
+        var rebootTagHit = ""
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                return when {
+                    p == "/common_page/login.lp" -> MockResponse().setResponseCode(200)
+                        .setBody("""<script>getObj("Frm_Logintoken").value = "42";</script>""")
+                    p == "/?_type=loginData&_tag=login_token" -> MockResponse().setResponseCode(200)
+                        .setBody("<ajax_response_xml_root>rand99</ajax_response_xml_root>")
+                    p == "/?_type=loginData&_tag=login_entry" && request.method == "POST" ->
+                        MockResponse().setResponseCode(200).setBody("""{"login_need_refresh":1}""")
+                    p == "/" && request.method == "GET" ->
+                        MockResponse().setResponseCode(200).setBody("""<script>var _sessionTOKEN = "shellTok55";</script>""")
+                    p == "/?_type=menuData&_tag=wlan_basic_lua.lua" -> MockResponse().setResponseCode(404)
+                    p == "/?_type=menuData&_tag=wlan_wlanbasicadconf_lua.lua" && request.method == "GET" ->
+                        MockResponse().setResponseCode(200).setBody(
+                            "<Instance><ParaName>ESSID</ParaName><ParaValue>WeZte5G</ParaValue>" +
+                                "<ParaName>KeyPassphrase</ParaName><ParaValue>passZte123</ParaValue>" +
+                                "<ParaName>ESSIDHideEnable</ParaName><ParaValue>0</ParaValue>" +
+                                "<ParaName>MaxUserNum</ParaName><ParaValue>20</ParaValue></Instance>"
+                        )
+                    p == "/?_type=menuData&_tag=wlan_wlanbasicadconf_lua.lua" && request.method == "POST" ->
+                        MockResponse().setResponseCode(200).setBody("<IF_ERRORID>0</IF_ERRORID>")
+                    p == "/?_type=menuData&_tag=lan_clients_lua.lua" -> MockResponse().setResponseCode(404)
+                    p == "/?_type=menuData&_tag=home_associatedevice_lua.lua" ->
+                        MockResponse().setResponseCode(200).setBody(
+                            "<Instance><ParaName>HostName</ParaName><ParaValue>Galaxy</ParaValue>" +
+                                "<ParaName>IpAddr</ParaName><ParaValue>192.168.1.15</ParaValue>" +
+                                "<ParaName>MacAddr</ParaName><ParaValue>aa:bb:cc:dd:ee:01</ParaValue></Instance>"
+                        )
+                    p == "/?_type=menuData&_tag=dev_mgt_lua.lua" -> MockResponse().setResponseCode(404)
+                    p == "/?_type=menuData&_tag=devmgr_restart_lua.lua" -> {
+                        rebootTagHit = request.body.readUtf8()
+                        MockResponse().setResponseCode(200).setBody("<IF_ERRORID>0</IF_ERRORID>")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val driver = ZteModernDriver()
+        val client = testClient()
+        assertTrue(driver.login(baseUrl(), client, "admin", "secret") is RouterResult.Success)
+
+        val wifi = driver.getWifiConfigs() as RouterResult.Success
+        assertEquals("WeZte5G", wifi.data.first().ssid)
+        assertEquals(20, wifi.data.first().maxClients)
+
+        val devices = driver.getConnectedDevices() as RouterResult.Success
+        assertEquals(1, devices.data.size)
+        assertEquals("Galaxy", devices.data[0].name)
+
+        assertTrue(driver.updateWifiConfig(wifi.data.first().copy(ssid = "WeZteNew")) is RouterResult.Success)
+        assertTrue(driver.reboot() is RouterResult.Success)
+        assertTrue(rebootTagHit.contains("IF_ACTION=devrestart"))
+        assertTrue(rebootTagHit.contains("_sessionTOKEN=shellTok55"))
+    }
+
+    @Test
+    fun zteLegacy_handlesGetObjToken_transferMeaning_andFullRebootFields() = runTest {
+        var rebootBody = ""
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val p = request.path.orEmpty()
+                return when {
+                    p == "/" && request.method == "GET" ->
+                        MockResponse().setResponseCode(200).setBody("""getObj("Frm_Logintoken").value = "77";""")
+                    p == "/" && request.method == "POST" ->
+                        MockResponse().setResponseCode(200).setBody("top_menu getpage.gch")
+                    p == "/getpage.gch?pid=1002&nextpage=net_wlan_conf_t.gch" && request.method == "GET" ->
+                        MockResponse().setResponseCode(200).setBody(
+                            """Transfer_meaning('ESSID','OldZte');Transfer_meaning('KeyPassphrase','oldpass9');"""
+                        )
+                    p == "/getpage.gch?pid=1002&nextpage=net_wlan_conf_t.gch" && request.method == "POST" ->
+                        MockResponse().setResponseCode(200).setBody("saved_ok")
+                    p == "/getpage.gch?pid=1002&nextpage=manager_dev_conf_t.gch" -> {
+                        rebootBody = request.body.readUtf8()
+                        MockResponse().setResponseCode(200).setBody("restarting")
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val driver = ZteLegacyDriver()
+        val client = testClient()
+        assertTrue(driver.login(baseUrl(), client, "admin", "secret") is RouterResult.Success)
+
+        val wifi = driver.getWifiConfigs() as RouterResult.Success
+        assertEquals("OldZte", wifi.data.first().ssid)
+
+        assertTrue(driver.reboot() is RouterResult.Success)
+        assertTrue(rebootBody.contains("IF_ACTION=devrestart"))
+        assertTrue(rebootBody.contains("flag=1"))
+    }
 }

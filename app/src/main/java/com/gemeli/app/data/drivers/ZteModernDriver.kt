@@ -36,6 +36,7 @@ class ZteModernDriver : RouterDriver {
     private var baseUrl: String = ""
     private var client: OkHttpClient? = null
     private var sessionToken: String = ""
+    private var activeWifiTag: String = "wlan_basic_lua.lua"
     private var lastUsername: String = ""
     private var lastPassword: String = ""
     private val debugLog = mutableListOf<String>()
@@ -79,16 +80,17 @@ class ZteModernDriver : RouterDriver {
         username: String,
         password: String
     ): RouterResult<Unit> = withContext(Dispatchers.IO) {
-        this@ZteModernDriver.baseUrl = baseUrl.trimEnd('/')
+        val resolvedBase = baseUrl.trimEnd('/')
+        this@ZteModernDriver.baseUrl = resolvedBase
         this@ZteModernDriver.client = client
 
-        val tokenPage = getString(client, "${this@ZteModernDriver.baseUrl}/common_page/login.lp")
-            ?: getString(client, "${this@ZteModernDriver.baseUrl}/")
+        val tokenPage = getString(client, "$resolvedBase/common_page/login.lp")
+            ?: getString(client, "$resolvedBase/")
             ?: return@withContext RouterResult.Error("مش قادرين نوصل لصفحة الراوتر")
 
-        val loginToken = Regex("""Frm_Logintoken["']?\s*[:=]\s*["']?(\d+)""").find(tokenPage)?.groupValues?.getOrNull(1) ?: ""
-        val randToken = getString(client, "${this@ZteModernDriver.baseUrl}/?_type=loginData&_tag=login_token")
-            ?.let { Regex("<ajax_response_xml_root>(.*?)</ajax_response_xml_root>").find(it)?.groupValues?.getOrNull(1) }
+        val loginToken = extractLoginToken(tokenPage)
+        val randToken = getString(client, "$resolvedBase/?_type=loginData&_tag=login_token")
+            ?.let { extractAllXmlTags(it, "ajax_response_xml_root").firstOrNull() }
             .orEmpty()
 
         val encodedPass = if (randToken.isNotBlank()) sha256Hex(password + randToken) else password
@@ -99,23 +101,60 @@ class ZteModernDriver : RouterDriver {
             .apply { if (loginToken.isNotBlank()) add("Frm_Logintoken", loginToken) }
             .build()
 
-        val respBody = runCatching {
-            client.newCall(Request.Builder().url("${this@ZteModernDriver.baseUrl}/").post(form).build())
-                .execute().use { resp ->
+        val loginTargets = listOf(
+            "$resolvedBase/?_type=loginData&_tag=login_entry",
+            "$resolvedBase/"
+        )
+
+        var authenticated = false
+        for (target in loginTargets) {
+            val (code, respBody) = runCatching {
+                client.newCall(
+                    Request.Builder()
+                        .url(target)
+                        .header("Referer", "$resolvedBase/")
+                        .post(form)
+                        .build()
+                ).execute().use { resp ->
                     val b = resp.body?.string().orEmpty()
-                    logTrace("POST / (login) -> HTTP ${resp.code} (${b.length} chars)")
-                    b
+                    logTrace("POST ${target.removePrefix(resolvedBase).ifBlank { "/" }} -> HTTP ${resp.code} (${b.length} chars)")
+                    resp.code to b
                 }
-        }.getOrNull() ?: return@withContext RouterResult.Error("فشل الاتصال براوتر ZTE")
+            }.getOrNull() ?: continue
 
-        sessionToken = Regex("""_sessionTOKEN\s*=\s*["']([^"']+)["']""").find(respBody)?.groupValues?.getOrNull(1).orEmpty()
+            if (code == 404 || code == 405) continue
 
-        val hasPositiveAuth = sessionToken.isNotBlank() ||
-            (!respBody.contains("login_error", ignoreCase = true) &&
-                !respBody.contains("Frm_Logintoken", ignoreCase = true) &&
-                (respBody.contains("menu_tree", ignoreCase = true) || respBody.contains("wlan_basic", ignoreCase = true)))
+            val extractedToken = extractSessionToken(respBody)
+            if (extractedToken.isNotBlank()) {
+                sessionToken = extractedToken
+                authenticated = true
+                break
+            }
 
-        if (!hasPositiveAuth) {
+            val rejected = respBody.contains("login_error", ignoreCase = true) ||
+                respBody.contains("login_error_msg", ignoreCase = true) ||
+                respBody.contains("Frm_Logintoken", ignoreCase = true)
+            if (rejected) {
+                if (target.contains("login_entry")) continue
+                break
+            }
+
+            val shellMarkers = respBody.contains("login_need_refresh", ignoreCase = true) ||
+                respBody.contains("menu_tree", ignoreCase = true) ||
+                respBody.contains("wlan_basic", ignoreCase = true)
+
+            if (code in 200..399 && shellMarkers) {
+                if (sessionToken.isBlank()) {
+                    val shellHtml = getString(client, "$resolvedBase/").orEmpty()
+                    val shellTok = extractSessionToken(shellHtml)
+                    if (shellTok.isNotBlank()) sessionToken = shellTok
+                }
+                authenticated = true
+                break
+            }
+        }
+
+        if (!authenticated) {
             RouterResult.Error("اليوزر أو الباسورد غلط، راجعهم في ضهر الراوتر")
         } else {
             lastUsername = username
@@ -134,26 +173,37 @@ class ZteModernDriver : RouterDriver {
         val c = client ?: return@withContext RouterResult.Error("لازم تدخل على الراوتر الأول")
 
         fun fetchAndParse(): List<WifiBandConfig>? {
-            val xml = getString(c, "$baseUrl/?_type=menuData&_tag=wlan_basic_lua.lua") ?: return null
-            if (isLoginPage(xml)) return null
-            val ssids = extractAllXmlTags(xml, "ESSID")
-            if (ssids.isEmpty()) return null
+            val candidateTags = listOf(
+                activeWifiTag,
+                "wlan_basic_lua.lua",
+                "wlan_wlanbasicadconf_lua.lua"
+            ).distinct()
 
-            val passes = extractAllXmlTags(xml, "KeyPassphrase")
-            val hides = extractAllXmlTags(xml, "ESSIDHideEnable")
-            val maxUsers = extractAllXmlTags(xml, "MaxUserNum")
+            for (tag in candidateTags) {
+                val xml = getString(c, "$baseUrl/?_type=menuData&_tag=$tag") ?: continue
+                if (isLoginPage(xml)) continue
+                val ssids = extractAllXmlTags(xml, "ESSID").ifEmpty { extractAllXmlTags(xml, "SSID") }
+                if (ssids.isEmpty()) continue
 
-            return ssids.take(2).mapIndexed { idx, ssid ->
-                WifiBandConfig(
-                    band = if (idx == 0) WifiBand.BAND_2_4GHZ else WifiBand.BAND_5GHZ,
-                    enabled = true,
-                    ssid = ssid.ifBlank { "Wi-Fi" },
-                    password = passes.getOrElse(idx) { passes.firstOrNull().orEmpty() },
-                    isHidden = hides.getOrElse(idx) { hides.firstOrNull() } == "1",
-                    maxClients = maxUsers.getOrElse(idx) { maxUsers.firstOrNull() }?.toIntOrNull()?.coerceIn(1, 32) ?: 16,
-                    maxClientsLimit = 32
-                )
+                activeWifiTag = tag
+                val passes = extractAllXmlTags(xml, "KeyPassphrase")
+                    .ifEmpty { extractAllXmlTags(xml, "PreSharedKey") }
+                val hides = extractAllXmlTags(xml, "ESSIDHideEnable")
+                val maxUsers = extractAllXmlTags(xml, "MaxUserNum")
+
+                return ssids.take(2).mapIndexed { idx, ssid ->
+                    WifiBandConfig(
+                        band = if (idx == 0) WifiBand.BAND_2_4GHZ else WifiBand.BAND_5GHZ,
+                        enabled = true,
+                        ssid = ssid.ifBlank { "Wi-Fi" },
+                        password = passes.getOrElse(idx) { passes.firstOrNull().orEmpty() },
+                        isHidden = hides.getOrElse(idx) { hides.firstOrNull() } == "1",
+                        maxClients = maxUsers.getOrElse(idx) { maxUsers.firstOrNull() }?.toIntOrNull()?.coerceIn(1, 32) ?: 16,
+                        maxClientsLimit = 32
+                    )
+                }
             }
+            return null
         }
 
         fetchAndParse()?.let { return@withContext RouterResult.Success(it) }
@@ -165,39 +215,54 @@ class ZteModernDriver : RouterDriver {
 
     override suspend fun updateWifiConfig(config: WifiBandConfig): RouterResult<Unit> = withContext(Dispatchers.IO) {
         val c = client ?: return@withContext RouterResult.Error("لازم تدخل على الراوتر الأول")
+        val candidateTags = listOf(
+            activeWifiTag,
+            "wlan_basic_lua.lua",
+            "wlan_wlanbasicadconf_lua.lua"
+        ).distinct()
         var lastCode: Int? = null
 
-        for (attempt in 0 until 2) {
-            val form = FormBody.Builder()
-                .add("IF_ACTION", "Apply")
-                .add("ESSID", config.ssid)
-                .add("KeyPassphrase", config.password)
-                .add("ESSIDHideEnable", if (config.isHidden) "1" else "0")
-                .add("MaxUserNum", config.maxClients.toString())
-                .apply { if (sessionToken.isNotBlank()) add("_sessionTOKEN", sessionToken) }
-                .build()
+        for (tag in candidateTags) {
+            for (attempt in 0 until 2) {
+                val form = FormBody.Builder()
+                    .add("IF_ACTION", "Apply")
+                    .add("ESSID", config.ssid)
+                    .add("KeyPassphrase", config.password)
+                    .add("ESSIDHideEnable", if (config.isHidden) "1" else "0")
+                    .add("MaxUserNum", config.maxClients.toString())
+                    .apply { if (sessionToken.isNotBlank()) add("_sessionTOKEN", sessionToken) }
+                    .build()
 
-            val (code, body) = try {
-                c.newCall(Request.Builder().url("$baseUrl/?_type=menuData&_tag=wlan_basic_lua.lua").post(form).build())
-                    .execute().use { resp ->
+                val (code, body) = try {
+                    c.newCall(
+                        Request.Builder()
+                            .url("$baseUrl/?_type=menuData&_tag=$tag")
+                            .header("Referer", "$baseUrl/")
+                            .post(form)
+                            .build()
+                    ).execute().use { resp ->
                         val b = resp.body?.string().orEmpty()
-                        logTrace("POST /?_type=menuData&_tag=wlan_basic_lua.lua -> HTTP ${resp.code} (${b.length} chars)")
+                        logTrace("POST /?_type=menuData&_tag=$tag -> HTTP ${resp.code} (${b.length} chars)")
                         resp.code to b
                     }
-            } catch (e: IOException) {
-                logTrace("POST /?_type=menuData&_tag=wlan_basic_lua.lua -> IOException (Wi-Fi reconnecting): ${e.message}")
-                return@withContext RouterResult.Success(Unit)
-            }
+                } catch (e: IOException) {
+                    logTrace("POST /?_type=menuData&_tag=$tag -> IOException (Wi-Fi reconnecting): ${e.message}")
+                    return@withContext RouterResult.Success(Unit)
+                }
 
-            lastCode = code
-            val authFail = code == 401 || code == 403 || isLoginPage(body)
-            if (code in 200..399 && !authFail && !isZteXmlError(body)) {
-                return@withContext RouterResult.Success(Unit)
+                lastCode = code
+                val authFail = code == 401 || code == 403 || isLoginPage(body)
+                if (code in 200..399 && !authFail && !isZteXmlError(body)) {
+                    activeWifiTag = tag
+                    return@withContext RouterResult.Success(Unit)
+                }
+                if (attempt == 0 && authFail && tryRelogin(c)) {
+                    continue
+                }
+                if (code == 404 || code == 405) break
+                val codeStr = lastCode?.toString() ?: "ERR"
+                return@withContext RouterResult.Error("الراوتر مقبلش التعديل (HTTP $codeStr) — جرب من الصفحة الأصلية")
             }
-            if (attempt == 0 && authFail && tryRelogin(c)) {
-                continue
-            }
-            break
         }
 
         val codeStr = lastCode?.toString() ?: "ERR"
@@ -208,24 +273,33 @@ class ZteModernDriver : RouterDriver {
         val c = client ?: return@withContext RouterResult.Error("لازم تدخل على الراوتر الأول")
 
         fun fetchAndParse(): List<ConnectedDevice>? {
-            val xml = getString(c, "$baseUrl/?_type=menuData&_tag=lan_clients_lua.lua") ?: return null
-            if (isLoginPage(xml)) return null
+            val candidateTags = listOf(
+                "lan_clients_lua.lua",
+                "home_associatedevice_lua.lua",
+                "wlan_assoc_lua.lua"
+            )
+            for (tag in candidateTags) {
+                val xml = getString(c, "$baseUrl/?_type=menuData&_tag=$tag") ?: continue
+                if (isLoginPage(xml)) continue
 
-            val names = extractAllXmlTags(xml, "HostName")
-            val ips = extractAllXmlTags(xml, "IPAddress")
-            val macs = extractAllXmlTags(xml, "MACAddress")
+                val names = extractAllXmlTags(xml, "HostName")
+                val ips = extractAllXmlTags(xml, "IPAddress").ifEmpty { extractAllXmlTags(xml, "IpAddr") }
+                val macs = extractAllXmlTags(xml, "MACAddress").ifEmpty { extractAllXmlTags(xml, "MacAddr") }
+                val count = maxOf(names.size, ips.size, macs.size)
+                if (count == 0) continue
 
-            val count = maxOf(names.size, ips.size, macs.size)
-            val raw = (0 until count).map { i ->
-                ConnectedDevice(
-                    id = macs.getOrElse(i) { "$i" },
-                    name = names.getOrElse(i) { "" }.ifBlank { "جهاز متصل" },
-                    ipAddress = ips.getOrElse(i) { "—" },
-                    macAddress = macs.getOrElse(i) { "—" },
-                    connectionType = ConnectionType.WIFI_2_4G
-                )
+                val raw = (0 until count).map { i ->
+                    ConnectedDevice(
+                        id = macs.getOrElse(i) { "$i" },
+                        name = names.getOrElse(i) { "" }.ifBlank { "جهاز متصل" },
+                        ipAddress = ips.getOrElse(i) { "—" },
+                        macAddress = macs.getOrElse(i) { "—" },
+                        connectionType = ConnectionType.WIFI_2_4G
+                    )
+                }
+                return DriverNetHelper.deduplicateDevices(raw)
             }
-            return DriverNetHelper.deduplicateDevices(raw)
+            return null
         }
 
         fetchAndParse()?.let { return@withContext RouterResult.Success(it) }
@@ -245,35 +319,52 @@ class ZteModernDriver : RouterDriver {
 
     override suspend fun reboot(): RouterResult<Unit> = withContext(Dispatchers.IO) {
         val c = client ?: return@withContext RouterResult.Error("لازم تدخل على الراوتر الأول")
+        val candidateTags = listOf(
+            "dev_mgt_lua.lua",
+            "devmgr_restart_lua.lua"
+        )
         var lastCode: Int? = null
 
-        for (attempt in 0 until 2) {
-            val form = FormBody.Builder()
-                .add("IF_ACTION", "devrestart")
-                .apply { if (sessionToken.isNotBlank()) add("_sessionTOKEN", sessionToken) }
-                .build()
+        for (tag in candidateTags) {
+            for (attempt in 0 until 2) {
+                val form = FormBody.Builder()
+                    .add("IF_ACTION", "devrestart")
+                    .add("IF_ERRORSTR", "SUCC")
+                    .add("IF_ERRORPARAM", "SUCC")
+                    .add("IF_ERRORTYPE", "-1")
+                    .add("flag", "1")
+                    .apply { if (sessionToken.isNotBlank()) add("_sessionTOKEN", sessionToken) }
+                    .build()
 
-            val (code, body) = try {
-                c.newCall(Request.Builder().url("$baseUrl/?_type=menuData&_tag=dev_mgt_lua.lua").post(form).build())
-                    .execute().use { resp ->
+                val (code, body) = try {
+                    c.newCall(
+                        Request.Builder()
+                            .url("$baseUrl/?_type=menuData&_tag=$tag")
+                            .header("Referer", "$baseUrl/")
+                            .post(form)
+                            .build()
+                    ).execute().use { resp ->
                         val b = resp.body?.string().orEmpty()
-                        logTrace("POST /?_type=menuData&_tag=dev_mgt_lua.lua -> HTTP ${resp.code} (${b.length} chars)")
+                        logTrace("POST /?_type=menuData&_tag=$tag -> HTTP ${resp.code} (${b.length} chars)")
                         resp.code to b
                     }
-            } catch (e: IOException) {
-                logTrace("POST /?_type=menuData&_tag=dev_mgt_lua.lua -> IOException (rebooting): ${e.message}")
-                return@withContext RouterResult.Success(Unit)
-            }
+                } catch (e: IOException) {
+                    logTrace("POST /?_type=menuData&_tag=$tag -> IOException (rebooting): ${e.message}")
+                    return@withContext RouterResult.Success(Unit)
+                }
 
-            lastCode = code
-            val authFail = code == 401 || code == 403 || isLoginPage(body)
-            if (code in 200..399 && !authFail && !isZteXmlError(body)) {
-                return@withContext RouterResult.Success(Unit)
+                lastCode = code
+                val authFail = code == 401 || code == 403 || isLoginPage(body)
+                if (code in 200..399 && !authFail && !isZteXmlError(body)) {
+                    return@withContext RouterResult.Success(Unit)
+                }
+                if (attempt == 0 && authFail && tryRelogin(c)) {
+                    continue
+                }
+                if (code == 404 || code == 405) break
+                val codeStr = lastCode?.toString() ?: "ERR"
+                return@withContext RouterResult.Error("الراوتر رفض أمر الريستارت (HTTP $codeStr) — جرب الصفحة الأصلية")
             }
-            if (attempt == 0 && authFail && tryRelogin(c)) {
-                continue
-            }
-            break
         }
 
         val codeStr = lastCode?.toString() ?: "ERR"
@@ -284,6 +375,22 @@ class ZteModernDriver : RouterDriver {
         lastUsername = ""
         lastPassword = ""
         sessionToken = ""
+    }
+
+    private fun extractLoginToken(html: String): String {
+        val getObjMatch = Regex("""getObj\(\s*["']Frm_Logintoken["']\s*\)\.value\s*=\s*["'](\d+)["']""")
+            .find(html)?.groupValues?.getOrNull(1)
+        if (!getObjMatch.isNullOrBlank()) return getObjMatch
+        return Regex("""Frm_Logintoken["']?\s*(?:value=|[:=])\s*["']?(\d+)""")
+            .find(html)?.groupValues?.getOrNull(1).orEmpty()
+    }
+
+    private fun extractSessionToken(body: String): String {
+        val direct = Regex("""_sessionTOKEN\s*=\s*["']([^"']+)["']""")
+            .find(body)?.groupValues?.getOrNull(1)
+        if (!direct.isNullOrBlank()) return direct
+        return Regex("""sessionToken\s*=\s*["']([^"']+)["']""")
+            .find(body)?.groupValues?.getOrNull(1).orEmpty()
     }
 
     private fun isLoginPage(body: String): Boolean {
@@ -302,18 +409,33 @@ class ZteModernDriver : RouterDriver {
     }
 
     private fun getString(c: OkHttpClient, url: String): String? = runCatching {
-        c.newCall(Request.Builder().url(url).get().build()).execute().use { resp ->
+        c.newCall(
+            Request.Builder()
+                .url(url)
+                .header("Referer", "$baseUrl/")
+                .get()
+                .build()
+        ).execute().use { resp ->
             val body = if (resp.isSuccessful) resp.body?.string() else null
             logTrace("GET ${url.removePrefix(baseUrl)} -> HTTP ${resp.code} (${body?.length ?: 0} chars)")
             body
         }
     }.getOrNull()
 
-    private fun extractAllXmlTags(xml: String, tag: String): List<String> =
-        Regex("<$tag>(.*?)</$tag>", RegexOption.DOT_MATCHES_ALL)
+    private fun extractAllXmlTags(xml: String, tag: String): List<String> {
+        val escaped = Regex.escape(tag)
+        val flags = setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE)
+        val direct = Regex("<$escaped>(.*?)</$escaped>", flags)
             .findAll(xml)
             .map { it.groupValues[1].trim() }
             .toList()
+        if (direct.isNotEmpty()) return direct
+
+        return Regex("""<ParaName>\s*$escaped\s*</ParaName>\s*<ParaValue>(.*?)</ParaValue>""", flags)
+            .findAll(xml)
+            .map { it.groupValues[1].trim() }
+            .toList()
+    }
 
     private fun sha256Hex(input: String): String =
         MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
