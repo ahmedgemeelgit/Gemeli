@@ -43,6 +43,7 @@ fun GemeliAppContent(
         AppScreen.DISCOVERY -> DiscoveryScreen(
             uiState = uiState,
             onRetry = viewModel::startDiscovery,
+            onManualSetup = { viewModel.enterManualRouterSetup() },
             onEnterPreview = viewModel::enterDemoPreview
         )
 
@@ -53,6 +54,8 @@ fun GemeliAppContent(
             onPasswordChange = { viewModel.updateLoginFields(password = it) },
             onSaveToggle = { viewModel.updateLoginFields(save = it) },
             onLoginClick = { viewModel.loginToRouter() },
+            onChangeGatewayIp = viewModel::updateGatewayAndRediscover,
+            onRediscover = { viewModel.startDiscovery(skipAutoLogin = true) },
             onOpenPreview = viewModel::enterDemoPreview,
             onOpenFallbackWebView = { viewModel.navigateTo(AppScreen.WEBVIEW) },
             onCopyDiagnostic = viewModel::copyDiagnosticReport,

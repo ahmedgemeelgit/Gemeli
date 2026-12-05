@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import com.gemeli.app.BuildConfig
 import com.gemeli.app.core.network.GatewayDiscovery
 import com.gemeli.app.core.network.InMemoryCookieJar
+import com.gemeli.app.core.network.PrivateIpGuard
 import com.gemeli.app.core.network.RouterHttpClientFactory
 import com.gemeli.app.core.network.WifiConnectionInfo
 import com.gemeli.app.core.network.WifiNetworkBinder
@@ -121,7 +122,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
         _uiState.update { it.copy(statusBanner = null) }
     }
 
-    fun startDiscovery() {
+    fun startDiscovery(skipAutoLogin: Boolean = false) {
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -142,13 +143,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
 
-            cookieJar.clear()
-            val client = RouterHttpClientFactory.create(
-                allowedGatewayHost = wifi.gatewayIp,
-                wifiSocketFactory = wifiBinder.getWifiSocketFactory(),
-                cookieJar = cookieJar
-            )
-            activeClient = client
+            val client = buildClientForGateway(wifi.gatewayIp)
 
             when (val probeResult = detector.detect(wifi.gatewayIp, client)) {
                 is RouterResult.Error -> {
@@ -161,7 +156,10 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 is RouterResult.Success -> {
                     val detected = probeResult.data
-                    val saved = credentialStore.getProfile(wifi.routerProfileKey)
+                    val exactSaved = credentialStore.getProfile(profileKeyFor(wifi.routerProfileKey, detected.driverId))
+                    val legacySaved = if (exactSaved == null) credentialStore.getProfile(wifi.routerProfileKey) else null
+                    val matchingLegacy = legacySaved?.takeIf { detected.isFallback || it.driverId == detected.driverId }
+                    val saved = exactSaved ?: matchingLegacy
 
                     val chosenOption = if (saved != null) {
                         RouterCatalog.findBestMatch(saved.driverId, saved.modelName)
@@ -187,7 +185,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
 
-                    if (saved != null && !chosenOption.isFallback && driver != null) {
+                    if (!skipAutoLogin && saved != null && !chosenOption.isFallback && driver != null) {
                         loginToRouter(saved.username, saved.password, save = true, autoAttempt = true)
                     } else {
                         _uiState.update { it.copy(currentScreen = AppScreen.LOGIN) }
@@ -198,31 +196,135 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectRouterModel(option: RouterModelOption) {
-        val currentDetected = _uiState.value.detectedRouter
-        val updatedDetected = currentDetected?.copy(
-            modelName = option.displayName,
-            driverId = option.driverId,
-            isFallback = option.isFallback
-        )
-        val driver = if (option.isFallback) null else DriverRegistry.findById(option.driverId)
-        _uiState.update {
-            it.copy(
-                selectedModel = option,
-                detectedRouter = updatedDetected,
-                activeDriver = driver,
-                loginError = null
-            )
+        viewModelScope.launch {
+            val wifi = _uiState.value.wifiInfo
+            val savedForOption = wifi?.let {
+                credentialStore.getProfile(profileKeyFor(it.routerProfileKey, option.driverId))
+                    ?: credentialStore.getProfile(it.routerProfileKey)?.takeIf { p -> p.driverId == option.driverId }
+            }
+            _uiState.update { state ->
+                val updatedDetected = state.detectedRouter?.copy(
+                    modelName = option.displayName,
+                    driverId = option.driverId,
+                    isFallback = option.isFallback
+                )
+                val driver = if (option.isFallback) null else DriverRegistry.findById(option.driverId)
+                state.copy(
+                    selectedModel = option,
+                    detectedRouter = updatedDetected,
+                    activeDriver = driver,
+                    loginUsername = savedForOption?.username ?: "admin",
+                    loginPassword = savedForOption?.password ?: "",
+                    loginError = null
+                )
+            }
         }
     }
 
-    fun openChangeRouterModel() {
-        _uiState.update {
-            it.copy(
-                isDemoMode = false,
-                currentScreen = AppScreen.LOGIN,
-                loginError = null
+    fun enterManualRouterSetup(customGatewayIp: String? = null) {
+        viewModelScope.launch {
+            wifiBinder.bindProcessToWifi()
+            val wifi = gatewayDiscovery.inspectCurrentWifi()
+            val cleanIp = customGatewayIp?.trim()?.takeIf { PrivateIpGuard.isPrivateLanIp(it) } ?: wifi.gatewayIp
+            buildClientForGateway(cleanIp)
+
+            val selected = _uiState.value.selectedModel
+            val manualDetected = DetectedRouter(
+                gatewayIp = cleanIp,
+                baseUrl = "http://$cleanIp",
+                modelName = selected.displayName,
+                manufacturer = selected.brand,
+                driverId = selected.driverId,
+                isFallback = selected.isFallback,
+                probeSnapshot = ProbeSnapshot(
+                    gatewayIp = cleanIp,
+                    baseUrl = "http://$cleanIp",
+                    statusCode = 0,
+                    headers = emptyMap(),
+                    title = "",
+                    bodySnippet = ""
+                )
             )
+            val savedForModel = credentialStore.getProfile(profileKeyFor(wifi.routerProfileKey, selected.driverId))
+            val driver = if (selected.isFallback) null else DriverRegistry.findById(selected.driverId)
+
+            _uiState.update {
+                it.copy(
+                    isDiscovering = false,
+                    isDemoMode = false,
+                    wifiInfo = wifi.copy(gatewayIp = cleanIp),
+                    detectedRouter = manualDetected,
+                    activeDriver = driver,
+                    loginUsername = savedForModel?.username ?: "admin",
+                    loginPassword = savedForModel?.password ?: "",
+                    currentScreen = AppScreen.LOGIN,
+                    loginError = null
+                )
+            }
         }
+    }
+
+    fun updateGatewayAndRediscover(newIp: String) {
+        val cleanIp = newIp.trim()
+        if (!PrivateIpGuard.isPrivateLanIp(cleanIp)) {
+            _uiState.update {
+                it.copy(loginError = "اكتب IP راوتر محلي صح (زي 192.168.1.1 أو 192.168.0.1)")
+            }
+            return
+        }
+        viewModelScope.launch {
+            _uiState.update { it.copy(isDiscovering = true, loginError = null) }
+            wifiBinder.bindProcessToWifi()
+            val wifi = gatewayDiscovery.inspectCurrentWifi()
+            val client = buildClientForGateway(cleanIp)
+            when (val probeResult = detector.detect(cleanIp, client)) {
+                is RouterResult.Success -> {
+                    val detected = probeResult.data
+                    val chosenOption = RouterCatalog.findBestMatch(detected.driverId, detected.modelName)
+                    val effectiveDetected = detected.copy(
+                        modelName = chosenOption.displayName,
+                        driverId = chosenOption.driverId,
+                        isFallback = chosenOption.isFallback
+                    )
+                    val driver = if (chosenOption.isFallback) null else DriverRegistry.findById(chosenOption.driverId)
+                    val saved = credentialStore.getProfile(profileKeyFor(wifi.routerProfileKey, chosenOption.driverId))
+                    _uiState.update {
+                        it.copy(
+                            isDiscovering = false,
+                            isDemoMode = false,
+                            wifiInfo = wifi.copy(gatewayIp = cleanIp),
+                            detectedRouter = effectiveDetected,
+                            selectedModel = chosenOption,
+                            activeDriver = driver,
+                            loginUsername = saved?.username ?: "admin",
+                            loginPassword = saved?.password ?: "",
+                            currentScreen = AppScreen.LOGIN
+                        )
+                    }
+                }
+                is RouterResult.Error -> {
+                    enterManualRouterSetup(cleanIp)
+                    _uiState.update {
+                        it.copy(statusBanner = "مقدرناش نتعرف أوتوماتيك على $cleanIp — اختار الموديل يدوياً")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun profileKeyFor(wifiKey: String, driverId: String): String = "${wifiKey}_$driverId"
+
+    private fun buildClientForGateway(gatewayIp: String): OkHttpClient {
+        cookieJar.clear()
+        return RouterHttpClientFactory.create(
+            allowedGatewayHost = gatewayIp,
+            wifiSocketFactory = wifiBinder.getWifiSocketFactory(),
+            cookieJar = cookieJar
+        ).also { activeClient = it }
+    }
+
+    fun openChangeRouterModel() {
+        startDiscovery(skipAutoLogin = true)
     }
 
     fun enterDemoPreview() {
@@ -292,7 +394,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
             if (save && wifi != null) {
                 credentialStore.saveProfile(
                     RouterProfile(
-                        routerKey = wifi.routerProfileKey,
+                        routerKey = profileKeyFor(wifi.routerProfileKey, selectedModel.driverId),
                         gatewayIp = detected.gatewayIp,
                         modelName = selectedModel.displayName,
                         driverId = selectedModel.driverId,
@@ -314,8 +416,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             val driver = _uiState.value.activeDriver
-            val client = activeClient
-            if (driver == null || client == null) {
+            if (driver == null) {
                 _uiState.update {
                     it.copy(
                         isLoggingIn = false,
@@ -324,6 +425,7 @@ class GemeliViewModel(application: Application) : AndroidViewModel(application) 
                 }
                 return@launch
             }
+            val client = activeClient ?: buildClientForGateway(detected.gatewayIp)
 
             when (val result = driver.login(detected.baseUrl, client, username.trim(), password)) {
                 is RouterResult.Success -> {

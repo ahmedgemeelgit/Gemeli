@@ -28,37 +28,45 @@ class RouterDetector(
         for (base in candidateUrls) {
             val res = safeGetFollowRedirects(client, "$base/")
             if (res != null) {
-                chosenBaseUrl = res.finalBaseUrl
-                statusCode = res.code
-                headersMap = res.headers
-                rootBody = res.body
+                val isBetterCandidate = chosenBaseUrl == null ||
+                    (statusCode !in 200..399 && res.code in 200..399 && res.body.isNotBlank()) ||
+                    (rootBody.isBlank() && res.body.isNotBlank())
 
-                // Upgrade HTTP -> HTTPS if router serves Huawei's JS SSLPort redirector
-                if (chosenBaseUrl.startsWith("http://")) {
-                    val httpsUpgradeBase = extractJsHttpsUpgradeBase(rootBody, gatewayIp)
-                    if (httpsUpgradeBase != null) {
-                        val httpsRes = safeGetFollowRedirects(client, "$httpsUpgradeBase/")
-                        if (httpsRes != null && httpsRes.body.isNotBlank()) {
-                            chosenBaseUrl = httpsRes.finalBaseUrl
-                            statusCode = httpsRes.code
-                            headersMap = httpsRes.headers
-                            rootBody = httpsRes.body
+                if (isBetterCandidate) {
+                    chosenBaseUrl = res.finalBaseUrl
+                    statusCode = res.code
+                    headersMap = res.headers
+                    rootBody = res.body
+
+                    // Upgrade HTTP -> HTTPS if router serves Huawei's JS SSLPort redirector
+                    if (chosenBaseUrl.startsWith("http://")) {
+                        val httpsUpgradeBase = extractJsHttpsUpgradeBase(rootBody, gatewayIp)
+                        if (httpsUpgradeBase != null) {
+                            val httpsRes = safeGetFollowRedirects(client, "$httpsUpgradeBase/")
+                            if (httpsRes != null && httpsRes.body.isNotBlank()) {
+                                chosenBaseUrl = httpsRes.finalBaseUrl
+                                statusCode = httpsRes.code
+                                headersMap = httpsRes.headers
+                                rootBody = httpsRes.body
+                            }
+                        }
+                    }
+
+                    // Follow HTML <meta http-equiv="refresh"> or JS location redirects on root page
+                    val clientRedirectTarget = extractClientRedirectTarget(rootBody, "$chosenBaseUrl/")
+                    if (clientRedirectTarget != null) {
+                        val redirectedRes = safeGetFollowRedirects(client, clientRedirectTarget)
+                        if (redirectedRes != null && redirectedRes.code in 200..299 && redirectedRes.body.isNotBlank()) {
+                            chosenBaseUrl = redirectedRes.finalBaseUrl
+                            statusCode = redirectedRes.code
+                            headersMap = redirectedRes.headers
+                            rootBody = "$rootBody\n<!-- redirected:$clientRedirectTarget -->\n${redirectedRes.body}"
                         }
                     }
                 }
-
-                // Follow HTML <meta http-equiv="refresh"> or JS location redirects on root page
-                val clientRedirectTarget = extractClientRedirectTarget(rootBody, "$chosenBaseUrl/")
-                if (clientRedirectTarget != null) {
-                    val redirectedRes = safeGetFollowRedirects(client, clientRedirectTarget)
-                    if (redirectedRes != null && redirectedRes.code in 200..299 && redirectedRes.body.isNotBlank()) {
-                        chosenBaseUrl = redirectedRes.finalBaseUrl
-                        statusCode = redirectedRes.code
-                        headersMap = redirectedRes.headers
-                        rootBody = "$rootBody\n<!-- redirected:$clientRedirectTarget -->\n${redirectedRes.body}"
-                    }
+                if (statusCode in 200..399 && rootBody.isNotBlank()) {
+                    break
                 }
-                break
             }
         }
 

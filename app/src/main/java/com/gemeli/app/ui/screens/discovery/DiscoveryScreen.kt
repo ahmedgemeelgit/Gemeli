@@ -31,6 +31,7 @@ import com.gemeli.app.ui.components.SoftIconBadge
 fun DiscoveryScreen(
     uiState: GemeliUiState,
     onRetry: () -> Unit,
+    onManualSetup: () -> Unit,
     onEnterPreview: () -> Unit
 ) {
     Surface(
@@ -117,6 +118,14 @@ fun DiscoveryScreen(
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("جرّب تاني")
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Button(
+                        onClick = onManualSetup,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("اختار الراوتر يدوياً")
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedButton(

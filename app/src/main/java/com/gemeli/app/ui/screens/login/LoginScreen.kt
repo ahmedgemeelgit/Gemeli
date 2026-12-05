@@ -22,6 +22,7 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Router
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -67,6 +68,8 @@ fun LoginScreen(
     onPasswordChange: (String) -> Unit,
     onSaveToggle: (Boolean) -> Unit,
     onLoginClick: () -> Unit,
+    onChangeGatewayIp: (String) -> Unit,
+    onRediscover: () -> Unit,
     onOpenPreview: () -> Unit,
     onOpenFallbackWebView: () -> Unit,
     onCopyDiagnostic: () -> Unit,
@@ -74,6 +77,7 @@ fun LoginScreen(
 ) {
     var showPassword by remember { mutableStateOf(false) }
     var showModelSheet by remember { mutableStateOf(false) }
+    var showIpDialog by remember { mutableStateOf(false) }
     val detected = uiState.detectedRouter
     val selectedModel = uiState.selectedModel
     val snackbarHostState = remember { SnackbarHostState() }
@@ -123,6 +127,18 @@ fun LoginScreen(
                         color = MaterialTheme.colorScheme.onPrimaryContainer,
                         modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
                     )
+                }
+            }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = { showIpDialog = true }) {
+                    Text("تغيير IP الراوتر")
+                }
+                TextButton(onClick = onRediscover) {
+                    Text("إعادة البحث")
                 }
             }
 
@@ -408,6 +424,60 @@ fun LoginScreen(
                 }
             }
         }
+    }
+
+    if (showIpDialog) {
+        var ipDraft by remember(detected?.gatewayIp) {
+            mutableStateOf(detected?.gatewayIp ?: "192.168.1.1")
+        }
+        AlertDialog(
+            onDismissRequest = { showIpDialog = false },
+            title = { Text("تغيير IP الراوتر", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = ipDraft,
+                        onValueChange = { ipDraft = it },
+                        label = { Text("Gateway IP") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("192.168.1.1", "192.168.0.1", "192.168.8.1").forEach { quickIp ->
+                            Surface(
+                                shape = RoundedCornerShape(999.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .clickable { ipDraft = quickIp }
+                            ) {
+                                Text(
+                                    text = quickIp,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showIpDialog = false
+                        onChangeGatewayIp(ipDraft)
+                    }
+                ) {
+                    Text("اتصل وجرّب")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showIpDialog = false }) {
+                    Text("إلغاء")
+                }
+            }
+        )
     }
 }
 

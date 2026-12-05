@@ -157,6 +157,25 @@ class RouterDetectorTest {
         )
     }
 
+    @Test
+    fun `prefers healthy HTTPS when HTTP returns 403 error`() = runTest {
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (request.path) {
+                    "/" -> MockResponse().setResponseCode(403).setBody("")
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+
+        val detector = createDetectorWithLoopback()
+        val client = RouterHttpClientFactory.create(allowedGatewayHost = "127.0.0.1", allowLoopbackForTest = true)
+        val probe = detector.detect("127.0.0.1:${server.port}", client)
+        assertTrue("Expected Success fallback even on 403 HTTP, got $probe", probe is RouterResult.Success)
+        val detected = (probe as RouterResult.Success).data
+        assertTrue(detected.isFallback)
+    }
+
     private fun createDetectorWithLoopback(): RouterDetector {
         return RouterDetector(DriverRegistry.createNativeDrivers())
     }
